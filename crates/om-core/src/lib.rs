@@ -35,6 +35,7 @@ pub mod queue;
 pub mod sandbox;
 pub mod schedule;
 pub mod session;
+pub mod subscription_pool;
 pub mod workspace;
 
 pub use error::{CoreError, CoreResult};

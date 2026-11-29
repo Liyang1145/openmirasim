@@ -100,6 +100,14 @@ define_id!(
     /// One session handing a prompt to another (W4-1).
     DispatchId
 );
+define_id!(
+    /// A space's ordered pool of upstream accounts for one provider (Phase 5A).
+    PoolId
+);
+define_id!(
+    /// One upstream account (API key or relay) inside a subscription pool.
+    PoolAccountId
+);
 
 #[cfg(test)]
 mod tests {

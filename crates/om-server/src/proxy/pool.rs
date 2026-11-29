@@ -1,0 +1,1331 @@
+//! Subscription pool router (Phase 5A).
+//!
+//! Holds every space's pools in memory with their decrypted secrets, picks the account
+//! for each proxied request, and moves accounts between states as the upstream answers:
+//!
+//! - `429` / `529` / `402`: `Exhausted` until the upstream's reset time (`retry-after`,
+//!   `anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`) or a default cooldown.
+//! - `401` / `403`: `AuthFailed` until an admin resets it or replaces the key.
+//! - success with usage headers at or above the pool's drain threshold: `Draining`
+//!   until the reported reset (or a default drain cooldown).
+//! - success past the account's local 5-hour request cap: `Exhausted` until the window
+//!   ends.
+//!
+//! Timed states end on their own. State changes are saved (so a restart does not hammer
+//! a rate-limited account) and announced to [`PoolRouter::subscribe`]rs.
+//!
+//! Admin changes go through the router so the database (with its permission check and
+//! audit entry, in one transaction) and the in-memory view never disagree.
+
+use super::crypto::CredentialCipher;
+use crate::db::{
+    AccountChange, Authorize, Db, PoolSnapshot, StoredAccountState, StoredPoolAccount,
+};
+use axum::http::HeaderMap;
+use om_core::ids::{PoolAccountId, PoolId, SessionId, SpaceId};
+use om_core::subscription_pool::{
+    AddPoolAccountRequest, CreatePoolRequest, DEFAULT_DRAIN_THRESHOLD_PCT, DEFAULT_MAX_CONCURRENCY,
+    DEFAULT_STICKY_TTL_SECS, PoolAccountKind, PoolAccountState, PoolAccountStatus,
+    PoolAccountSummary, PoolFailoverEvent, PoolStrategy, ReorderPoolAccountsRequest,
+    SubscriptionPool, SubscriptionPoolDetail, UpdatePoolAccountRequest, UpdatePoolRequest,
+    validate_api_key, validate_concurrency,
+};
+use om_core::{CoreError, CoreResult, now_ms};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+/// Length of the local request window used by `soft_limit_requests_5h`.
+pub const WINDOW_MS: i64 = 5 * 3600 * 1000;
+/// Longest cooldown taken from upstream headers (a bogus header cannot park an account
+/// for longer).
+const MAX_COOLDOWN_MS: i64 = 7 * 24 * 3600 * 1000;
+/// Sticky entries kept before stale ones are swept.
+const MAX_STICKY: usize = 4096;
+/// Successful requests between two saves of an account's counters.
+const SAVE_EVERY: u32 = 20;
+
+/// Router settings.
+#[derive(Debug, Clone)]
+pub struct PoolRouterConfig {
+    /// Cooldown after a rate limit that named no reset time.
+    pub default_cooldown: Duration,
+    /// Drain time when usage crossed the threshold and no reset time was given.
+    pub default_drain: Duration,
+    /// How long an admin's "switch to the next account" keeps the account out.
+    pub manual_switch_cooldown: Duration,
+    /// Accounts one request may try before the proxy answers with the last failure.
+    pub max_attempts: usize,
+}
+
+impl Default for PoolRouterConfig {
+    fn default() -> Self {
+        Self {
+            default_cooldown: Duration::from_secs(60),
+            default_drain: Duration::from_secs(15 * 60),
+            manual_switch_cooldown: Duration::from_secs(3600),
+            max_attempts: 4,
+        }
+    }
+}
+
+/// What is encrypted per account.
+#[derive(Serialize, Deserialize)]
+struct SecretPayload {
+    api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    egress_proxy_url: Option<String>,
+}
+
+/// An account's decrypted secret. `Debug` never prints it.
+pub struct AccountSecret {
+    pub api_key: String,
+    pub egress_proxy_url: Option<String>,
+}
+
+impl fmt::Debug for AccountSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountSecret")
+            .field("api_key", &"<redacted>")
+            .field("has_egress_proxy", &self.egress_proxy_url.is_some())
+            .finish()
+    }
+}
+
+struct AccountRt {
+    summary: PoolAccountSummary,
+    ciphertext: String,
+    /// `None` when the stored secret could not be decrypted (wrong key, corruption).
+    secret: Option<Arc<AccountSecret>>,
+    /// Parsed relay base URL.
+    base: Option<reqwest::Url>,
+    state: PoolAccountState,
+    window_used_pct: Option<f32>,
+    window_started_at: Option<i64>,
+    requests_in_window: u32,
+    in_flight: u32,
+    last_used_at: Option<i64>,
+    unsaved: u32,
+}
+
+impl AccountRt {
+    /// Ends a timed state whose time has come; true when it changed.
+    fn recover(&mut self, now: i64) -> bool {
+        match self.state.until() {
+            Some(until) if until <= now => {
+                self.state = PoolAccountState::Ready;
+                self.window_used_pct = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn healthy(&self) -> bool {
+        self.summary.enabled && self.secret.is_some() && self.state == PoolAccountState::Ready
+    }
+
+    fn saturated(&self) -> bool {
+        self.in_flight >= self.summary.max_concurrency.max(1)
+    }
+
+    fn stored_state(&self) -> StoredAccountState {
+        StoredAccountState {
+            account_id: self.summary.id.clone(),
+            state: self.state.clone(),
+            window_used_pct: self.window_used_pct,
+            window_started_at: self.window_started_at,
+            requests_in_window: self.requests_in_window,
+            last_used_at: self.last_used_at,
+        }
+    }
+}
+
+struct PoolRt {
+    pool: SubscriptionPool,
+    accounts: Vec<AccountRt>,
+}
+
+impl PoolRt {
+    fn active(&self) -> Option<&PoolAccountId> {
+        self.accounts
+            .iter()
+            .find(|a| a.healthy())
+            .map(|a| &a.summary.id)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    pools: HashMap<PoolId, PoolRt>,
+    /// `(pool, session) -> (account, expires_at ms)`
+    sticky: HashMap<(PoolId, SessionId), (PoolAccountId, i64)>,
+}
+
+/// Why no account could be leased.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcquireError {
+    /// Every account (fallbacks included) is out; the earliest comes back at `retry_at`.
+    Exhausted { retry_at: Option<i64> },
+    /// Healthy accounts exist but all are at their concurrency limit.
+    Busy,
+}
+
+/// How an upstream answered a leased request.
+#[derive(Debug)]
+pub enum Outcome<'a> {
+    /// Any response that is not a rate limit or a key rejection.
+    Response { status: u16, headers: &'a HeaderMap },
+    /// `429`, `529` or `402`.
+    RateLimited { status: u16, headers: &'a HeaderMap },
+    /// `401` or `403`.
+    Rejected { status: u16 },
+    /// The request never got an answer (connect error, timeout).
+    Transport,
+}
+
+impl<'a> Outcome<'a> {
+    /// Classifies an upstream status.
+    pub fn from_status(status: u16, headers: &'a HeaderMap) -> Self {
+        match status {
+            429 | 529 | 402 => Self::RateLimited { status, headers },
+            401 | 403 => Self::Rejected { status },
+            _ => Self::Response { status, headers },
+        }
+    }
+
+    /// Whether another account should be tried.
+    pub fn retry_elsewhere(&self) -> bool {
+        !matches!(self, Self::Response { .. })
+    }
+}
+
+/// One account reserved for one request; frees its concurrency slot when dropped.
+pub struct PoolLease {
+    router: Arc<PoolRouter>,
+    pub space_id: SpaceId,
+    pub pool_id: PoolId,
+    pub account_id: PoolAccountId,
+    pub kind: PoolAccountKind,
+    pub secret: Arc<AccountSecret>,
+    /// Relay base URL; `None` means the provider's own upstream.
+    pub base: Option<reqwest::Url>,
+}
+
+impl fmt::Debug for PoolLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolLease")
+            .field("pool_id", &self.pool_id)
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PoolLease {
+    fn drop(&mut self) {
+        let mut st = self.router.lock();
+        if let Some(a) = st.pools.get_mut(&self.pool_id).and_then(|p| {
+            p.accounts
+                .iter_mut()
+                .find(|a| a.summary.id == self.account_id)
+        }) {
+            a.in_flight = a.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+/// The pools of every space, in memory, plus their admin operations.
+pub struct PoolRouter {
+    db: Db,
+    cipher: CredentialCipher,
+    config: PoolRouterConfig,
+    /// Key-proxy provider ids pools may serve.
+    providers: HashSet<String>,
+    state: Mutex<State>,
+    events: broadcast::Sender<PoolFailoverEvent>,
+    reload_lock: tokio::sync::Mutex<()>,
+}
+
+impl fmt::Debug for PoolRouter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolRouter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolRouter {
+    /// Loads every pool. `providers` are the key proxy's provider ids. Accounts whose
+    /// secret cannot be decrypted load as `AuthFailed` instead of failing startup.
+    pub async fn load(
+        db: Db,
+        cipher: CredentialCipher,
+        config: PoolRouterConfig,
+        providers: impl IntoIterator<Item = String>,
+    ) -> CoreResult<Arc<Self>> {
+        let (events, _) = broadcast::channel(256);
+        let router = Arc::new(Self {
+            db,
+            cipher,
+            config,
+            providers: providers.into_iter().collect(),
+            state: Mutex::new(State::default()),
+            events,
+            reload_lock: tokio::sync::Mutex::new(()),
+        });
+        let snapshots = router.db.load_all_pools().await?;
+        {
+            let mut st = router.lock();
+            for snap in snapshots {
+                let rt = router.build_pool(snap, None);
+                st.pools.insert(rt.pool.id.clone(), rt);
+            }
+        }
+        Ok(router)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Accounts one request may try.
+    pub fn max_attempts(&self) -> usize {
+        self.config.max_attempts.max(1)
+    }
+
+    /// Failover events, for consoles.
+    pub fn subscribe(&self) -> broadcast::Receiver<PoolFailoverEvent> {
+        self.events.subscribe()
+    }
+
+    fn decrypt(&self, account: &StoredPoolAccount) -> Option<Arc<AccountSecret>> {
+        let plain = self
+            .cipher
+            .decrypt(&account.secret_ciphertext, account.summary.id.as_str())
+            .ok()?;
+        let payload: SecretPayload = serde_json::from_slice(&plain).ok()?;
+        Some(Arc::new(AccountSecret {
+            api_key: payload.api_key,
+            egress_proxy_url: payload.egress_proxy_url,
+        }))
+    }
+
+    /// Builds a pool's runtime view from a snapshot, keeping the live state of accounts
+    /// that `previous` already had with the same secret.
+    fn build_pool(&self, snap: PoolSnapshot, mut previous: Option<PoolRt>) -> PoolRt {
+        let mut accounts = Vec::with_capacity(snap.accounts.len());
+        for (stored, saved) in snap.accounts {
+            let old = previous.as_mut().and_then(|p| {
+                let i = p
+                    .accounts
+                    .iter()
+                    .position(|a| a.summary.id == stored.summary.id)?;
+                Some(p.accounts.swap_remove(i))
+            });
+            let base = stored
+                .summary
+                .upstream_base_url
+                .as_deref()
+                .and_then(|u| super::parse_upstream_base(u).ok());
+            match old {
+                Some(mut a) if a.ciphertext == stored.secret_ciphertext => {
+                    a.summary = stored.summary;
+                    a.base = base;
+                    accounts.push(a);
+                }
+                old => {
+                    let secret = self.decrypt(&stored);
+                    let mut a = AccountRt {
+                        secret: secret.clone(),
+                        base,
+                        state: PoolAccountState::Ready,
+                        window_used_pct: None,
+                        window_started_at: None,
+                        requests_in_window: 0,
+                        in_flight: old.as_ref().map_or(0, |o| o.in_flight),
+                        last_used_at: None,
+                        unsaved: 0,
+                        summary: stored.summary,
+                        ciphertext: stored.secret_ciphertext,
+                    };
+                    if let Some(s) = saved {
+                        a.state = s.state;
+                        a.window_used_pct = s.window_used_pct;
+                        a.window_started_at = s.window_started_at;
+                        a.requests_in_window = s.requests_in_window;
+                        a.last_used_at = s.last_used_at;
+                    }
+                    if secret.is_none() {
+                        a.state = PoolAccountState::AuthFailed {
+                            message: "stored credential cannot be decrypted (was OM_CREDENTIAL_KEY changed?)"
+                                .into(),
+                        };
+                    }
+                    accounts.push(a);
+                }
+            }
+        }
+        accounts.sort_by(|a, b| {
+            (a.summary.priority, &a.summary.id).cmp(&(b.summary.priority, &b.summary.id))
+        });
+        PoolRt {
+            pool: snap.pool,
+            accounts,
+        }
+    }
+
+    /// Re-reads every pool of `space` from the database (after an admin change).
+    async fn reload_space(&self, space: &SpaceId) -> CoreResult<()> {
+        // One reload at a time, so a slower reload never applies an older read.
+        let _serial = self.reload_lock.lock().await;
+        let pools = self.db.list_pools(space).await?;
+        let mut snaps = Vec::with_capacity(pools.len());
+        for p in pools {
+            match self.db.load_pool(&p.id).await {
+                Ok(s) => snaps.push(s),
+                Err(CoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut st = self.lock();
+        let mut previous: HashMap<PoolId, PoolRt> = HashMap::new();
+        st.pools.retain(|id, rt| {
+            if &rt.pool.space_id == space {
+                previous.insert(
+                    id.clone(),
+                    std::mem::replace(
+                        rt,
+                        PoolRt {
+                            pool: rt.pool.clone(),
+                            accounts: Vec::new(),
+                        },
+                    ),
+                );
+                false
+            } else {
+                true
+            }
+        });
+        for snap in snaps {
+            let prev = previous.remove(&snap.pool.id);
+            let rt = self.build_pool(snap, prev);
+            st.pools.insert(rt.pool.id.clone(), rt);
+        }
+        let live: HashSet<PoolId> = st.pools.keys().cloned().collect();
+        st.sticky.retain(|(p, _), _| live.contains(p));
+        Ok(())
+    }
+
+    /// The pool sessions of `space` use for `provider`, if one is set up and enabled.
+    pub fn pool_for(&self, space: &SpaceId, provider: &str) -> Option<PoolId> {
+        let st = self.lock();
+        st.pools
+            .values()
+            .find(|p| {
+                &p.pool.space_id == space
+                    && p.pool.provider == provider
+                    && p.pool.is_default
+                    && p.pool.enabled
+            })
+            .map(|p| p.pool.id.clone())
+    }
+
+    /// Leases an account of `pool_id` (or of its fallbacks) for one request, skipping
+    /// `excluded` accounts (those already tried for this request).
+    pub fn acquire(
+        self: &Arc<Self>,
+        pool_id: &PoolId,
+        session: &SessionId,
+        excluded: &HashSet<PoolAccountId>,
+    ) -> Result<PoolLease, AcquireError> {
+        let now = now_ms();
+        let mut st = self.lock();
+        let mut visited = HashSet::new();
+        let mut next = Some(pool_id.clone());
+        let mut retry_at: Option<i64> = None;
+        let mut recovered = Vec::new();
+        while let Some(pid) = next.take() {
+            if !visited.insert(pid.clone()) {
+                break;
+            }
+            let sticky = st.sticky.get(&(pid.clone(), session.clone())).cloned();
+            let Some(rt) = st.pools.get_mut(&pid) else {
+                break;
+            };
+            next = rt.pool.fallback_pool_id.clone();
+            if !rt.pool.enabled {
+                continue;
+            }
+            for a in rt.accounts.iter_mut() {
+                if a.recover(now) {
+                    recovered.push(a.stored_state());
+                }
+            }
+            let candidates = || {
+                rt.accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.healthy() && !excluded.contains(&a.summary.id))
+            };
+            let any_healthy = candidates().next().is_some();
+            let free = |i: &usize| !rt.accounts[*i].saturated();
+            let sticky_pick = match (rt.pool.strategy, sticky) {
+                (PoolStrategy::StickyThenDrain, Some((acc, exp))) if exp > now => candidates()
+                    .map(|(i, _)| i)
+                    .filter(free)
+                    .find(|&i| rt.accounts[i].summary.id == acc),
+                _ => None,
+            };
+            let pick = sticky_pick.or_else(|| match rt.pool.strategy {
+                PoolStrategy::SequentialDrain | PoolStrategy::StickyThenDrain => {
+                    candidates().map(|(i, _)| i).find(free)
+                }
+                PoolStrategy::LeastUsedWindow => {
+                    candidates().map(|(i, _)| i).filter(free).min_by(|&x, &y| {
+                        let (a, b) = (&rt.accounts[x], &rt.accounts[y]);
+                        a.window_used_pct
+                            .unwrap_or(0.0)
+                            .total_cmp(&b.window_used_pct.unwrap_or(0.0))
+                            .then(a.in_flight.cmp(&b.in_flight))
+                            .then(a.summary.priority.cmp(&b.summary.priority))
+                    })
+                }
+            });
+            if let Some(i) = pick {
+                let a = &mut rt.accounts[i];
+                a.in_flight += 1;
+                a.last_used_at = Some(now);
+                let lease = PoolLease {
+                    router: Arc::clone(self),
+                    space_id: rt.pool.space_id.clone(),
+                    pool_id: pid.clone(),
+                    account_id: a.summary.id.clone(),
+                    kind: a.summary.kind,
+                    secret: a.secret.clone().expect("healthy accounts have a secret"),
+                    base: a.base.clone(),
+                };
+                let strategy = rt.pool.strategy;
+                let ttl = i64::from(rt.pool.sticky_ttl_secs) * 1000;
+                if strategy == PoolStrategy::StickyThenDrain {
+                    if st.sticky.len() >= MAX_STICKY {
+                        st.sticky.retain(|_, (_, exp)| *exp > now);
+                    }
+                    if st.sticky.len() < MAX_STICKY {
+                        st.sticky.insert(
+                            (pid, session.clone()),
+                            (lease.account_id.clone(), now.saturating_add(ttl)),
+                        );
+                    }
+                }
+                drop(st);
+                self.persist(recovered);
+                return Ok(lease);
+            }
+            if any_healthy {
+                // Healthy but all busy: wait rather than spill into the fallback.
+                drop(st);
+                self.persist(recovered);
+                return Err(AcquireError::Busy);
+            }
+            let earliest = rt
+                .accounts
+                .iter()
+                .filter(|a| a.summary.enabled && a.secret.is_some())
+                .filter_map(|a| a.state.until())
+                .min();
+            retry_at = match (retry_at, earliest) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+        }
+        drop(st);
+        self.persist(recovered);
+        Err(AcquireError::Exhausted { retry_at })
+    }
+
+    /// Records how the upstream answered `lease`'s request.
+    pub fn report(&self, lease: &PoolLease, outcome: Outcome<'_>) {
+        let now = now_ms();
+        let mut st = self.lock();
+        let Some(rt) = st.pools.get_mut(&lease.pool_id) else {
+            return;
+        };
+        let threshold = f32::from(rt.pool.drain_threshold_pct);
+        let before = rt.active().cloned();
+        let Some(a) = rt
+            .accounts
+            .iter_mut()
+            .find(|a| a.summary.id == lease.account_id)
+        else {
+            return;
+        };
+        let mut changed = false;
+        let mut reason = String::new();
+        match outcome {
+            Outcome::Transport => return,
+            Outcome::Rejected { status } => {
+                a.state = PoolAccountState::AuthFailed {
+                    message: format!("upstream answered {status}"),
+                };
+                reason = format!("upstream_{status}");
+                changed = true;
+            }
+            Outcome::RateLimited { status, headers } => {
+                let until = reset_at(headers, now)
+                    .unwrap_or(now + self.config.default_cooldown.as_millis() as i64);
+                reason = format!("upstream_{status}");
+                a.state = PoolAccountState::Exhausted {
+                    until,
+                    reason: reason.clone(),
+                };
+                changed = true;
+            }
+            Outcome::Response { status, headers } => {
+                if !(200..300).contains(&status) {
+                    return;
+                }
+                if a.window_started_at.is_none_or(|s| now - s >= WINDOW_MS) {
+                    a.window_started_at = Some(now);
+                    a.requests_in_window = 0;
+                }
+                a.requests_in_window = a.requests_in_window.saturating_add(1);
+                a.unsaved += 1;
+                if let Some(pct) = used_pct(headers) {
+                    a.window_used_pct = Some(pct);
+                    if pct >= threshold && a.state == PoolAccountState::Ready {
+                        let until = reset_at(headers, now)
+                            .unwrap_or(now + self.config.default_drain.as_millis() as i64);
+                        reason = "drain_threshold".into();
+                        a.state = PoolAccountState::Draining {
+                            until,
+                            reason: format!("upstream reported {pct:.1}% used"),
+                        };
+                        changed = true;
+                    }
+                }
+                if let Some(cap) = a.summary.soft_limit_requests_5h
+                    && a.requests_in_window >= cap
+                    && a.state == PoolAccountState::Ready
+                {
+                    let until = a.window_started_at.unwrap_or(now) + WINDOW_MS;
+                    reason = "local_request_cap".into();
+                    a.state = PoolAccountState::Exhausted {
+                        until,
+                        reason: format!("local cap of {cap} requests per 5h reached"),
+                    };
+                    changed = true;
+                }
+            }
+        }
+        let save = (changed || a.unsaved >= SAVE_EVERY).then(|| {
+            a.unsaved = 0;
+            a.stored_state()
+        });
+        let until = a.state.until();
+        let event = changed.then(|| PoolFailoverEvent {
+            space_id: rt.pool.space_id.clone(),
+            pool_id: rt.pool.id.clone(),
+            from_account_id: before.or_else(|| Some(lease.account_id.clone())),
+            to_account_id: rt.active().cloned(),
+            reason,
+            until,
+            ts: now,
+        });
+        drop(st);
+        if let Some(e) = event {
+            tracing::info!(
+                pool = %e.pool_id,
+                from = ?e.from_account_id,
+                to = ?e.to_account_id,
+                reason = %e.reason,
+                "subscription pool moved traffic"
+            );
+            let _ = self.events.send(e);
+        }
+        self.persist(save.into_iter().collect());
+    }
+
+    /// Saves states in the background (never on the request path).
+    fn persist(&self, states: Vec<StoredAccountState>) {
+        if states.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = self.db.clone();
+        handle.spawn(async move {
+            for s in states {
+                if let Err(e) = db.save_pool_account_state(s).await {
+                    tracing::warn!(error = %e, "saving pool account state failed");
+                }
+            }
+        });
+    }
+
+    // ----- views -----
+
+    fn detail_of(rt: &PoolRt, now: i64) -> SubscriptionPoolDetail {
+        let active = rt.active().cloned();
+        let accounts: Vec<_> = rt
+            .accounts
+            .iter()
+            .map(|a| {
+                // Show timed states that already ended as `Ready`.
+                let state = match a.state.until() {
+                    Some(u) if u <= now => PoolAccountState::Ready,
+                    _ => a.state.clone(),
+                };
+                PoolAccountStatus {
+                    account: a.summary.clone(),
+                    active: active.as_ref() == Some(&a.summary.id),
+                    state,
+                    window_used_pct: a.window_used_pct,
+                    requests_in_window: a.requests_in_window,
+                    in_flight: a.in_flight,
+                    last_used_at: a.last_used_at,
+                }
+            })
+            .collect();
+        let routable = rt.accounts.iter().any(|a| {
+            a.summary.enabled
+                && a.secret.is_some()
+                && a.state.until().is_none_or(|u| u <= now)
+                && !matches!(a.state, PoolAccountState::AuthFailed { .. })
+        });
+        let next_recovery_at = if routable {
+            None
+        } else {
+            rt.accounts
+                .iter()
+                .filter(|a| a.summary.enabled)
+                .filter_map(|a| a.state.until())
+                .min()
+        };
+        SubscriptionPoolDetail {
+            pool: rt.pool.clone(),
+            accounts,
+            next_recovery_at,
+        }
+    }
+
+    /// A pool with its accounts' live state. Pools of other spaces are `NotFound`.
+    pub fn detail(&self, space: &SpaceId, pool_id: &PoolId) -> CoreResult<SubscriptionPoolDetail> {
+        let st = self.lock();
+        st.pools
+            .get(pool_id)
+            .filter(|p| &p.pool.space_id == space)
+            .map(|p| Self::detail_of(p, now_ms()))
+            .ok_or_else(|| CoreError::NotFound(format!("pool {pool_id}")))
+    }
+
+    /// Every pool of a space, by name.
+    pub fn list(&self, space: &SpaceId) -> Vec<SubscriptionPoolDetail> {
+        let st = self.lock();
+        let now = now_ms();
+        let mut v: Vec<_> = st
+            .pools
+            .values()
+            .filter(|p| &p.pool.space_id == space)
+            .map(|p| Self::detail_of(p, now))
+            .collect();
+        v.sort_by(|a, b| a.pool.name.cmp(&b.pool.name));
+        v
+    }
+
+    // ----- admin operations (each checks permissions and audits in the database) -----
+
+    /// Creates a pool for one of the key proxy's providers.
+    pub async fn create_pool(
+        &self,
+        space: &SpaceId,
+        req: CreatePoolRequest,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        if !self.providers.contains(&req.provider) {
+            return Err(CoreError::InvalidInput(format!(
+                "unknown provider `{}`",
+                req.provider
+            )));
+        }
+        let now = now_ms();
+        let pool = SubscriptionPool {
+            id: PoolId::new(),
+            space_id: space.clone(),
+            name: req.name.trim().to_owned(),
+            provider: req.provider,
+            strategy: req.strategy.unwrap_or_default(),
+            drain_threshold_pct: req
+                .drain_threshold_pct
+                .unwrap_or(DEFAULT_DRAIN_THRESHOLD_PCT),
+            sticky_ttl_secs: req.sticky_ttl_secs.unwrap_or(DEFAULT_STICKY_TTL_SECS),
+            fallback_pool_id: req.fallback_pool_id,
+            is_default: req.make_default.unwrap_or(false),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let created = self.db.create_pool(pool, auth).await?;
+        self.reload_space(space).await?;
+        self.detail(space, &created.id)
+    }
+
+    pub async fn update_pool(
+        &self,
+        pool_id: &PoolId,
+        mut req: UpdatePoolRequest,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        req.name = req.name.map(|n| n.trim().to_owned());
+        let pool = self.db.update_pool(pool_id, req, auth).await?;
+        self.reload_space(&pool.space_id).await?;
+        self.detail(&pool.space_id, pool_id)
+    }
+
+    pub async fn delete_pool(&self, pool_id: &PoolId, auth: Authorize) -> CoreResult<()> {
+        let pool = self.db.delete_pool(pool_id, auth).await?;
+        self.reload_space(&pool.space_id).await
+    }
+
+    fn validate_egress(url: &str) -> CoreResult<()> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|e| CoreError::InvalidInput(format!("egress_proxy_url: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5h" | "socks5")
+            || parsed.host_str().is_none()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(CoreError::InvalidInput(
+                "egress_proxy_url must be an http, https or socks5h URL with a host".into(),
+            ));
+        }
+        reqwest::Proxy::all(url).map_err(|_| {
+            CoreError::InvalidInput("egress_proxy_url is not a usable proxy".into())
+        })?;
+        Ok(())
+    }
+
+    fn seal(
+        &self,
+        id: &PoolAccountId,
+        api_key: String,
+        egress: Option<String>,
+    ) -> CoreResult<String> {
+        let payload = serde_json::to_vec(&SecretPayload {
+            api_key,
+            egress_proxy_url: egress,
+        })
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.cipher.encrypt(&payload, id.as_str())
+    }
+
+    /// Adds an account to a pool.
+    pub async fn add_account(
+        &self,
+        pool_id: &PoolId,
+        req: AddPoolAccountRequest,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        validate_api_key(&req.api_key)?;
+        let max_concurrency = req.max_concurrency.unwrap_or(DEFAULT_MAX_CONCURRENCY);
+        validate_concurrency(max_concurrency)?;
+        if req.soft_limit_requests_5h == Some(0) {
+            return Err(CoreError::InvalidInput(
+                "soft_limit_requests_5h must be at least 1".into(),
+            ));
+        }
+        let base = match (req.kind, &req.upstream_base_url) {
+            (PoolAccountKind::ExternalRelay, Some(u)) => Some(
+                super::parse_upstream_base(u)?
+                    .as_str()
+                    .trim_end_matches('/')
+                    .to_owned(),
+            ),
+            (PoolAccountKind::ExternalRelay, None) => {
+                return Err(CoreError::InvalidInput(
+                    "an external relay needs upstream_base_url".into(),
+                ));
+            }
+            (PoolAccountKind::ApiKey, Some(_)) => {
+                return Err(CoreError::InvalidInput(
+                    "an api_key account uses the provider's upstream; add a relay to use another URL"
+                        .into(),
+                ));
+            }
+            (PoolAccountKind::ApiKey, None) => None,
+        };
+        let egress = req.egress_proxy_url.filter(|u| !u.trim().is_empty());
+        if let Some(e) = &egress {
+            Self::validate_egress(e)?;
+        }
+        let id = PoolAccountId::new();
+        let now = now_ms();
+        let account = StoredPoolAccount {
+            secret_ciphertext: self.seal(&id, req.api_key, egress.clone())?,
+            summary: PoolAccountSummary {
+                id,
+                pool_id: pool_id.clone(),
+                label: req.label.trim().to_owned(),
+                priority: 0,
+                kind: req.kind,
+                upstream_base_url: base,
+                has_egress_proxy: egress.is_some(),
+                max_concurrency,
+                soft_limit_requests_5h: req.soft_limit_requests_5h,
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            },
+        };
+        self.db
+            .add_pool_account(account, req.priority, auth)
+            .await?;
+        let pool = self.db.get_pool(pool_id).await?;
+        self.reload_space(&pool.space_id).await?;
+        self.detail(&pool.space_id, pool_id)
+    }
+
+    /// Changes an account. A new key or egress proxy also clears its state.
+    pub async fn update_account(
+        &self,
+        account_id: &PoolAccountId,
+        req: UpdatePoolAccountRequest,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        if let Some(m) = req.max_concurrency {
+            validate_concurrency(m)?;
+        }
+        if req.soft_limit_requests_5h == Some(0) {
+            return Err(CoreError::InvalidInput(
+                "soft_limit_requests_5h must be at least 1".into(),
+            ));
+        }
+        let secret = if req.api_key.is_some() || req.egress_proxy_url.is_some() {
+            // Keep the parts not being replaced.
+            let current = {
+                let st = self.lock();
+                st.pools
+                    .values()
+                    .flat_map(|p| p.accounts.iter())
+                    .find(|a| &a.summary.id == account_id)
+                    .map(|a| a.secret.clone())
+            };
+            let current =
+                current.ok_or_else(|| CoreError::NotFound(format!("pool account {account_id}")))?;
+            let api_key = match (&req.api_key, &current) {
+                (Some(k), _) => {
+                    validate_api_key(k)?;
+                    k.clone()
+                }
+                (None, Some(c)) => c.api_key.clone(),
+                (None, None) => {
+                    return Err(CoreError::InvalidInput(
+                        "the stored key cannot be read; send a new api_key".into(),
+                    ));
+                }
+            };
+            let egress = match &req.egress_proxy_url {
+                Some(e) if e.trim().is_empty() => None,
+                Some(e) => {
+                    Self::validate_egress(e)?;
+                    Some(e.clone())
+                }
+                None => current.as_ref().and_then(|c| c.egress_proxy_url.clone()),
+            };
+            let has_egress = egress.is_some();
+            Some((self.seal(account_id, api_key, egress)?, has_egress))
+        } else {
+            None
+        };
+        let change = AccountChange {
+            label: req.label.map(|l| l.trim().to_owned()),
+            enabled: req.enabled,
+            max_concurrency: req.max_concurrency,
+            soft_limit_requests_5h: if req.clear_soft_limit == Some(true) {
+                Some(None)
+            } else {
+                req.soft_limit_requests_5h.map(Some)
+            },
+            secret,
+        };
+        let acc = self
+            .db
+            .update_pool_account(account_id, change, auth)
+            .await?;
+        let pool = self.db.get_pool(&acc.summary.pool_id).await?;
+        self.reload_space(&pool.space_id).await?;
+        self.detail(&pool.space_id, &pool.id)
+    }
+
+    pub async fn delete_account(
+        &self,
+        account_id: &PoolAccountId,
+        auth: Authorize,
+    ) -> CoreResult<()> {
+        let acc = self.db.delete_pool_account(account_id, auth).await?;
+        let pool = self.db.get_pool(&acc.summary.pool_id).await?;
+        self.reload_space(&pool.space_id).await
+    }
+
+    pub async fn reorder(
+        &self,
+        pool_id: &PoolId,
+        req: ReorderPoolAccountsRequest,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        self.db
+            .reorder_pool_accounts(pool_id, req.account_ids, auth)
+            .await?;
+        let pool = self.db.get_pool(pool_id).await?;
+        self.reload_space(&pool.space_id).await?;
+        self.detail(&pool.space_id, pool_id)
+    }
+
+    /// Puts an account back to `Ready` (clears cooldowns and `AuthFailed`).
+    pub async fn reset_account(
+        &self,
+        pool_id: &PoolId,
+        account_id: &PoolAccountId,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        self.set_state(pool_id, account_id, auth, "pool.account_reset", |_| {
+            PoolAccountState::Ready
+        })
+        .await
+    }
+
+    /// Moves traffic off an account for the manual-switch cooldown.
+    pub async fn switch_away(
+        &self,
+        pool_id: &PoolId,
+        account_id: &PoolAccountId,
+        auth: Authorize,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        let cooldown = self.config.manual_switch_cooldown.as_millis() as i64;
+        self.set_state(
+            pool_id,
+            account_id,
+            auth,
+            "pool.account_switched_away",
+            move |now| PoolAccountState::Draining {
+                until: now + cooldown,
+                reason: "switched away by an admin".into(),
+            },
+        )
+        .await
+    }
+
+    async fn set_state(
+        &self,
+        pool_id: &PoolId,
+        account_id: &PoolAccountId,
+        auth: Authorize,
+        action: &str,
+        state: impl FnOnce(i64) -> PoolAccountState,
+    ) -> CoreResult<SubscriptionPoolDetail> {
+        // Check the account belongs to the pool before authorizing / auditing.
+        let known = {
+            let st = self.lock();
+            st.pools
+                .get(pool_id)
+                .is_some_and(|p| p.accounts.iter().any(|a| &a.summary.id == account_id))
+        };
+        if !known {
+            return Err(CoreError::NotFound(format!("pool account {account_id}")));
+        }
+        let pool = self
+            .db
+            .authorize_pool_action(
+                pool_id,
+                auth,
+                action,
+                account_id.as_str(),
+                serde_json::json!({"pool_id": pool_id}),
+            )
+            .await?;
+        let now = now_ms();
+        let (save, event) = {
+            let mut st = self.lock();
+            let rt = st
+                .pools
+                .get_mut(pool_id)
+                .ok_or_else(|| CoreError::NotFound(format!("pool {pool_id}")))?;
+            let before = rt.active().cloned();
+            let a = rt
+                .accounts
+                .iter_mut()
+                .find(|a| &a.summary.id == account_id)
+                .ok_or_else(|| CoreError::NotFound(format!("pool account {account_id}")))?;
+            a.state = state(now);
+            if a.state == PoolAccountState::Ready {
+                a.window_used_pct = None;
+                a.requests_in_window = 0;
+                a.window_started_at = None;
+            }
+            let save = a.stored_state();
+            let until = a.state.until();
+            let event = PoolFailoverEvent {
+                space_id: rt.pool.space_id.clone(),
+                pool_id: pool_id.clone(),
+                from_account_id: before,
+                to_account_id: rt.active().cloned(),
+                reason: action.trim_start_matches("pool.").to_owned(),
+                until,
+                ts: now,
+            };
+            (save, event)
+        };
+        self.db.save_pool_account_state(save).await?;
+        let _ = self.events.send(event);
+        self.detail(&pool.space_id, pool_id)
+    }
+}
+
+// ----- upstream header parsing -----
+
+fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name)?.to_str().ok().map(str::trim)
+}
+
+/// When the upstream says its limit resets (unix ms), the latest of the times it gives,
+/// capped at a week from now.
+pub fn reset_at(h: &HeaderMap, now: i64) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let mut take = |t: i64| {
+        let t = t.clamp(now + 1000, now + MAX_COOLDOWN_MS);
+        best = Some(best.map_or(t, |b| b.max(t)));
+    };
+    if let Some(s) = header(h, "retry-after").and_then(|v| v.parse::<u64>().ok()) {
+        take(now.saturating_add((s.min(u32::MAX as u64) as i64) * 1000));
+    }
+    if let Some(s) = header(h, "x-om-quota-reset-after-seconds").and_then(|v| v.parse::<f64>().ok())
+        && s.is_finite()
+        && s >= 0.0
+    {
+        take(now.saturating_add((s.min(1e9) * 1000.0) as i64));
+    }
+    for kind in ["tokens", "input-tokens", "output-tokens", "requests"] {
+        if let Some(t) =
+            header(h, &format!("anthropic-ratelimit-{kind}-reset")).and_then(parse_rfc3339_ms)
+        {
+            take(t);
+        }
+    }
+    for kind in ["tokens", "requests"] {
+        if let Some(ms) =
+            header(h, &format!("x-ratelimit-reset-{kind}")).and_then(parse_duration_ms)
+        {
+            take(now.saturating_add(ms));
+        }
+    }
+    best
+}
+
+/// Window usage the upstream reports, in percent: the highest of its limits.
+pub fn used_pct(h: &HeaderMap) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    let mut take = |p: f32| {
+        if p.is_finite() {
+            let p = p.clamp(0.0, 100.0);
+            best = Some(best.map_or(p, |b| b.max(p)));
+        }
+    };
+    if let Some(p) = header(h, "x-om-quota-used-percent").and_then(|v| v.parse::<f32>().ok()) {
+        take(p);
+    }
+    for (limit, remaining) in [
+        (
+            "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-tokens-remaining",
+        ),
+        (
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-requests-remaining",
+        ),
+        ("x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens"),
+        (
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+        ),
+    ] {
+        let l = header(h, limit).and_then(|v| v.parse::<f64>().ok());
+        let r = header(h, remaining).and_then(|v| v.parse::<f64>().ok());
+        if let (Some(l), Some(r)) = (l, r)
+            && l > 0.0
+        {
+            take(((l - r) / l * 100.0) as f32);
+        }
+    }
+    best
+}
+
+/// `1h2m3.5s`, `6m0s`, `20ms`, `30s` or bare seconds, in milliseconds.
+fn parse_duration_ms(s: &str) -> Option<i64> {
+    if let Ok(secs) = s.parse::<f64>() {
+        return (secs.is_finite() && secs >= 0.0).then(|| (secs.min(1e9) * 1000.0) as i64);
+    }
+    let mut total = 0f64;
+    let mut num = String::new();
+    let mut chars = s.chars().peekable();
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let v: f64 = num.parse().ok()?;
+        num.clear();
+        let unit = match c {
+            'h' => 3_600_000.0,
+            'm' if chars.peek() == Some(&'s') => {
+                chars.next();
+                1.0
+            }
+            'm' => 60_000.0,
+            's' => 1000.0,
+            _ => return None,
+        };
+        total += v * unit;
+        any = true;
+    }
+    (any && num.is_empty() && total.is_finite()).then(|| total.min(1e12) as i64)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)` to unix milliseconds.
+fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = s.get(r)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut frac_ms = 0i64;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        let digits = s.get(start..i)?;
+        if digits.is_empty() {
+            return None;
+        }
+        let padded = format!("{:0<3}", &digits[..digits.len().min(3)]);
+        frac_ms = padded.parse().ok()?;
+    }
+    let offset_min = match b.get(i)? {
+        b'Z' | b'z' if i + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if i + 6 == b.len() && b[i + 3] == b':' => {
+            let m = num(i + 1..i + 3)? * 60 + num(i + 4..i + 6)?;
+            if *sign == b'+' { m } else { -m }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400 + hh * 3600 + mm * 60 + ss - offset_min * 60) * 1000) + frac_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn rfc3339() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-29T12:00:00Z"),
+            Some(1_795_953_600_000)
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-29T20:00:00.5+08:00"),
+            Some(1_795_953_600_500)
+        );
+        for bad in [
+            "",
+            "2026-11-29",
+            "2026-13-01T00:00:00Z",
+            "2026-11-29T00:00:00",
+            "2026-11-29T00:00:00Zx",
+            "２０２６-11-29T00:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration_ms("20ms"), Some(20));
+        assert_eq!(parse_duration_ms("6m0s"), Some(360_000));
+        assert_eq!(parse_duration_ms("1h2m3.5s"), Some(3_723_500));
+        assert_eq!(parse_duration_ms("30"), Some(30_000));
+        for bad in ["", "5x", "m", "1h2", "-3"] {
+            assert_eq!(parse_duration_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reset_takes_latest_and_is_capped() {
+        let now = 1_000_000;
+        let h = headers(&[("retry-after", "30"), ("x-ratelimit-reset-tokens", "1m0s")]);
+        assert_eq!(reset_at(&h, now), Some(now + 60_000));
+        let h = headers(&[("retry-after", "999999999")]);
+        assert_eq!(reset_at(&h, now), Some(now + MAX_COOLDOWN_MS));
+        let h = headers(&[("retry-after", "0")]);
+        assert_eq!(reset_at(&h, now), Some(now + 1000));
+        assert_eq!(reset_at(&HeaderMap::new(), now), None);
+    }
+
+    #[test]
+    fn usage_is_the_highest_limit() {
+        let h = headers(&[
+            ("anthropic-ratelimit-tokens-limit", "1000"),
+            ("anthropic-ratelimit-tokens-remaining", "40"),
+            ("anthropic-ratelimit-requests-limit", "100"),
+            ("anthropic-ratelimit-requests-remaining", "90"),
+        ]);
+        assert_eq!(used_pct(&h), Some(96.0));
+        assert_eq!(
+            used_pct(&headers(&[("x-om-quota-used-percent", "250")])),
+            Some(100.0)
+        );
+        assert_eq!(
+            used_pct(&headers(&[("x-om-quota-used-percent", "NaN")])),
+            None
+        );
+        assert_eq!(used_pct(&HeaderMap::new()), None);
+    }
+}

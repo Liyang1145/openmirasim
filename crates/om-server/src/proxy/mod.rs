@@ -17,7 +17,18 @@
 //! Inside `bwrap`, reaching the host loopback needs a shared network namespace, so
 //! [`ProxyEnvSandbox`] turns networking on for proxied sessions. The agent still holds
 //! no key; restricting other egress (nftables / slirp4netns) is a separate step.
+//!
+//! With a [`pool::PoolRouter`], a session's space can route a provider through a
+//! subscription pool instead of the single configured key: the proxy leases an account,
+//! and on a rate limit or key rejection retries the same request on the next account
+//! before anything reaches the agent (the body is already buffered). A provider may then
+//! have no static key at all ([`ProviderConfig::pooled`]); sessions in spaces without a
+//! pool for it get `503`.
 
+pub mod crypto;
+pub mod pool;
+#[cfg(test)]
+mod pool_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +38,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use om_core::ids::SessionId;
+use om_core::ids::{PoolAccountId, SessionId, SpaceId};
 use om_core::proxy::{ProviderInfo, ProviderKind};
 use om_core::sandbox::{CommandSpec, Sandbox, SandboxMode, SandboxSpec};
 use om_core::{CoreError, CoreResult};
@@ -54,7 +65,8 @@ pub struct ProviderConfig {
     /// (`https://api.anthropic.com`, `https://api.openai.com/v1`,
     /// `https://api.deepseek.com`).
     pub upstream: String,
-    api_key: String,
+    /// `None` for a provider served only through subscription pools.
+    api_key: Option<String>,
     /// Overrides the kind's default environment variable names.
     pub base_url_env: Option<String>,
     pub api_key_env: Option<String>,
@@ -71,7 +83,20 @@ impl ProviderConfig {
             id: id.into(),
             kind,
             upstream: upstream.into(),
-            api_key: api_key.into(),
+            api_key: Some(api_key.into()),
+            base_url_env: None,
+            api_key_env: None,
+        }
+    }
+
+    /// A provider with no server-wide key: only sessions whose space has a subscription
+    /// pool for it can use it.
+    pub fn pooled(id: impl Into<String>, kind: ProviderKind, upstream: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            upstream: upstream.into(),
+            api_key: None,
             base_url_env: None,
             api_key_env: None,
         }
@@ -99,7 +124,7 @@ impl fmt::Debug for ProviderConfig {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("upstream", &self.upstream)
-            .field("api_key", &"<redacted>")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -166,6 +191,8 @@ impl fmt::Debug for SessionGrant {
 
 struct Grant {
     session_id: SessionId,
+    /// The session's space, which selects its subscription pools.
+    space_id: Option<SpaceId>,
     expires_at: Instant,
     requests: AtomicU64,
     upstream_errors: AtomicU64,
@@ -200,11 +227,52 @@ impl GrantStore {
     }
 }
 
-/// A validated provider: its config plus the parsed base URL and the auth header value.
+/// A validated provider: its config plus the parsed base URL and the auth header value
+/// (`None` for a pool-only provider).
 struct Provider {
     config: ProviderConfig,
     base: reqwest::Url,
-    key_header: HeaderValue,
+    key_header: Option<HeaderValue>,
+}
+
+/// The credential header for `key` the way `kind` expects it.
+fn key_header(kind: ProviderKind, key: &str) -> Option<HeaderValue> {
+    let mut v = HeaderValue::from_str(&match kind {
+        ProviderKind::Anthropic => key.to_owned(),
+        ProviderKind::OpenAi => format!("Bearer {key}"),
+    })
+    .ok()?;
+    v.set_sensitive(true);
+    Some(v)
+}
+
+fn set_key(headers: &mut HeaderMap, kind: ProviderKind, value: HeaderValue) {
+    match kind {
+        ProviderKind::Anthropic => headers.insert("x-api-key", value),
+        ProviderKind::OpenAi => headers.insert(header::AUTHORIZATION, value),
+    };
+}
+
+/// Parses an upstream (or relay) base URL: http(s), a host, no query, fragment or
+/// credentials; trailing slashes removed.
+fn parse_upstream_base(raw: &str) -> CoreResult<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| CoreError::InvalidInput(format!("upstream URL: {e}")))?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+    {
+        return Err(CoreError::InvalidInput(
+            "upstream URL must be http(s) with a host and no query, fragment or credentials".into(),
+        ));
+    }
+    let mut base = url;
+    let trimmed = base.path().trim_end_matches('/').to_owned();
+    base.set_path(&trimmed);
+    Ok(base)
 }
 
 struct Inner {
@@ -216,6 +284,9 @@ struct Inner {
     /// Bounds concurrent buffered request bodies in RAM (16 * 8 MiB <= 128 MiB worst-case).
     body_slots: Arc<tokio::sync::Semaphore>,
     client: reqwest::Client,
+    pools: Option<Arc<pool::PoolRouter>>,
+    /// Upstream clients per account egress proxy URL.
+    egress_clients: Mutex<HashMap<String, reqwest::Client>>,
 }
 
 /// Handle to the running proxy. Cheap to clone.
@@ -267,40 +338,27 @@ fn validate(config: &ProxyConfig) -> CoreResult<HashMap<String, Provider>> {
                 p.id
             )));
         }
-        let url = reqwest::Url::parse(&p.upstream)
-            .map_err(|e| CoreError::InvalidInput(format!("provider `{}` upstream: {e}", p.id)))?;
-        if !matches!(url.scheme(), "https" | "http")
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.host_str().is_none()
-        {
-            return Err(CoreError::InvalidInput(format!(
-                "provider `{}` upstream must be an http(s) URL with a host and no query, fragment or credentials",
-                p.id
-            )));
-        }
-        if p.api_key.trim().is_empty() {
-            return Err(CoreError::InvalidInput(format!(
-                "provider `{}` has an empty API key",
-                p.id
-            )));
-        }
-        let mut key_header = HeaderValue::from_str(&match p.kind {
-            ProviderKind::Anthropic => p.api_key.clone(),
-            ProviderKind::OpenAi => format!("Bearer {}", p.api_key),
-        })
-        .map_err(|_| {
+        let base = parse_upstream_base(&p.upstream).map_err(|_| {
             CoreError::InvalidInput(format!(
-                "provider `{}` API key is not a valid header value",
+                "provider `{}` upstream must be an http(s) URL with a host and no query, fragment or credentials",
                 p.id
             ))
         })?;
-        key_header.set_sensitive(true);
-        let mut base = url;
-        let trimmed = base.path().trim_end_matches('/').to_owned();
-        base.set_path(&trimmed);
+        let key_header = match &p.api_key {
+            None => None,
+            Some(k) if k.trim().is_empty() => {
+                return Err(CoreError::InvalidInput(format!(
+                    "provider `{}` has an empty API key",
+                    p.id
+                )));
+            }
+            Some(k) => Some(key_header(p.kind, k).ok_or_else(|| {
+                CoreError::InvalidInput(format!(
+                    "provider `{}` API key is not a valid header value",
+                    p.id
+                ))
+            })?),
+        };
         let (b, k) = p.env_names();
         for name in [b, k] {
             if !env_names.insert(name.clone()) {
@@ -330,6 +388,16 @@ impl KeyProxy {
     pub async fn start(
         config: ProxyConfig,
         bind: SocketAddr,
+    ) -> CoreResult<(Self, JoinHandle<()>)> {
+        Self::start_with_pools(config, bind, None).await
+    }
+
+    /// [`KeyProxy::start`] with subscription pools: sessions granted with
+    /// [`KeyProxy::grant_in_space`] use their space's default pool for a provider.
+    pub async fn start_with_pools(
+        config: ProxyConfig,
+        bind: SocketAddr,
+        pools: Option<Arc<pool::PoolRouter>>,
     ) -> CoreResult<(Self, JoinHandle<()>)> {
         if !bind.ip().is_loopback() {
             return Err(CoreError::InvalidInput(
@@ -362,6 +430,8 @@ impl KeyProxy {
                 providers,
                 store: Mutex::default(),
                 client,
+                pools,
+                egress_clients: Mutex::default(),
             }),
         };
         let app = Router::new()
@@ -400,10 +470,30 @@ impl KeyProxy {
     /// Issues the session's token (revoking any previous one) and the environment its
     /// agent needs.
     pub fn grant(&self, session_id: &SessionId) -> CoreResult<SessionGrant> {
+        self.issue(session_id, None)
+    }
+
+    /// [`KeyProxy::grant`] for a session of `space`, so its requests use the space's
+    /// subscription pools.
+    pub fn grant_in_space(
+        &self,
+        session_id: &SessionId,
+        space: &SpaceId,
+    ) -> CoreResult<SessionGrant> {
+        self.issue(session_id, Some(space.clone()))
+    }
+
+    /// The pool router, when pools are enabled.
+    pub fn pools(&self) -> Option<&Arc<pool::PoolRouter>> {
+        self.inner.pools.as_ref()
+    }
+
+    fn issue(&self, session_id: &SessionId, space_id: Option<SpaceId>) -> CoreResult<SessionGrant> {
         let token = new_token()?;
         let h = hash(&token);
         let grant = Arc::new(Grant {
             session_id: session_id.clone(),
+            space_id,
             expires_at: Instant::now() + self.inner.config.token_ttl,
             requests: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
@@ -699,6 +789,8 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
     let Some(url) = upstream_url(&provider.base, raw_rest, req.uri().query()) else {
         return error(StatusCode::BAD_REQUEST, "path not allowed");
     };
+    let req_query = req.uri().query().map(str::to_owned);
+    let raw_rest = raw_rest.to_owned();
 
     // Concurrency: check per-session cap BEFORE acquiring a global slot so a noisy session
     // cannot steal global capacity while being rate-limited with 429.
@@ -726,11 +818,6 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
             headers.append(name.clone(), value.clone());
         }
     }
-    match provider.config.kind {
-        ProviderKind::Anthropic => headers.insert("x-api-key", provider.key_header.clone()),
-        ProviderKind::OpenAi => headers.insert(header::AUTHORIZATION, provider.key_header.clone()),
-    };
-
     let Ok(_body_permit) = proxy.inner.body_slots.clone().try_acquire_owned() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "proxy body buffer busy");
     };
@@ -746,6 +833,30 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
     };
 
+    let pool = proxy.inner.pools.as_ref().and_then(|router| {
+        let space = grant.space_id.as_ref()?;
+        Some((router, router.pool_for(space, &provider_id)?))
+    });
+    if let Some((router, pool_id)) = pool {
+        let target = Target {
+            provider,
+            provider_id: &provider_id,
+            raw_rest: &raw_rest,
+            query: req_query.as_deref(),
+            method,
+            headers,
+            body,
+        };
+        return forward_pooled(&proxy, router, &pool_id, &grant, target, guard).await;
+    }
+
+    let Some(key) = provider.key_header.clone() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no upstream account is configured for this provider in this space",
+        );
+    };
+    set_key(&mut headers, provider.config.kind, key);
     let upstream = proxy
         .inner
         .client
@@ -768,7 +879,12 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
             return error(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
+    stream_back(resp, guard)
+}
 
+/// Copies an upstream response back to the client, holding `held` (concurrency slots,
+/// pool lease) until the body is fully streamed.
+fn stream_back<H: Send + Sync + 'static>(resp: reqwest::Response, held: H) -> Response {
     let mut out = Response::builder().status(resp.status());
     let hop = connection_named(resp.headers());
     for (name, value) in resp.headers() {
@@ -777,11 +893,149 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         }
     }
     let stream = futures::StreamExt::map(resp.bytes_stream(), move |chunk| {
-        let _held = &guard;
+        let _held = &held;
         chunk
     });
     out.body(Body::from_stream(stream))
         .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "bad upstream response"))
+}
+
+/// A request ready to send upstream, minus the credential.
+struct Target<'a> {
+    provider: &'a Provider,
+    provider_id: &'a str,
+    raw_rest: &'a str,
+    query: Option<&'a str>,
+    method: Method,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+}
+
+impl KeyProxy {
+    /// The upstream client for an account's egress proxy (cached per proxy URL).
+    fn egress_client(&self, egress: Option<&str>) -> Option<reqwest::Client> {
+        let Some(url) = egress else {
+            return Some(self.inner.client.clone());
+        };
+        let mut cache = self
+            .inner
+            .egress_clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = cache.get(url) {
+            return Some(c.clone());
+        }
+        let c = reqwest::Client::builder()
+            .connect_timeout(self.inner.config.connect_timeout)
+            .read_timeout(self.inner.config.read_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(url).ok()?)
+            .build()
+            .ok()?;
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(url.to_owned(), c.clone());
+        Some(c)
+    }
+}
+
+/// Sends `t` through the pool, moving to the next account on a rate limit, a key
+/// rejection or a transport error, as long as nothing has reached the client yet.
+async fn forward_pooled(
+    proxy: &KeyProxy,
+    router: &Arc<pool::PoolRouter>,
+    pool_id: &om_core::ids::PoolId,
+    grant: &Arc<Grant>,
+    t: Target<'_>,
+    guard: InFlight,
+) -> Response {
+    use pool::{AcquireError, Outcome};
+    let max_attempts = router_attempts(router);
+    let mut excluded: std::collections::HashSet<PoolAccountId> = Default::default();
+    let mut last: Option<(reqwest::Response, pool::PoolLease)> = None;
+    for _ in 0..max_attempts {
+        let lease = match router.acquire(pool_id, &grant.session_id, &excluded) {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some((resp, lease)) = last {
+                    return stream_back(resp, (guard, lease));
+                }
+                return match e {
+                    AcquireError::Busy => error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "every account of the pool is busy; retry shortly",
+                    ),
+                    AcquireError::Exhausted { retry_at } => {
+                        let mut r = error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "every account of the pool is rate-limited or unavailable",
+                        );
+                        if let Some(at) = retry_at {
+                            let secs = ((at - om_core::now_ms()).max(0) + 999) / 1000;
+                            if let Ok(v) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                                r.headers_mut().insert(header::RETRY_AFTER, v);
+                            }
+                        }
+                        r
+                    }
+                };
+            }
+        };
+        excluded.insert(lease.account_id.clone());
+        let base = lease.base.as_ref().unwrap_or(&t.provider.base);
+        let Some(url) = upstream_url(base, t.raw_rest, t.query) else {
+            return error(StatusCode::BAD_REQUEST, "path not allowed");
+        };
+        let Some(key) = key_header(t.provider.config.kind, &lease.secret.api_key) else {
+            router.report(&lease, Outcome::Rejected { status: 0 });
+            continue;
+        };
+        let Some(client) = proxy.egress_client(lease.secret.egress_proxy_url.as_deref()) else {
+            router.report(&lease, Outcome::Transport);
+            continue;
+        };
+        let mut headers = t.headers.clone();
+        set_key(&mut headers, t.provider.config.kind, key);
+        let sent = client
+            .request(t.method.clone(), url)
+            .headers(headers)
+            .body(t.body.clone())
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    session = %grant.session_id,
+                    provider = %t.provider_id,
+                    account = %lease.account_id,
+                    error = %e.without_url(),
+                    "pooled upstream request failed"
+                );
+                router.report(&lease, Outcome::Transport);
+                continue;
+            }
+        };
+        let outcome = Outcome::from_status(resp.status().as_u16(), resp.headers());
+        let retry = outcome.retry_elsewhere();
+        router.report(&lease, outcome);
+        if !retry {
+            return stream_back(resp, (guard, lease));
+        }
+        grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        // Keep the latest failure to pass through if no account is left.
+        last = Some((resp, lease));
+    }
+    match last {
+        Some((resp, lease)) => stream_back(resp, (guard, lease)),
+        None => error(StatusCode::BAD_GATEWAY, "upstream request failed"),
+    }
+}
+
+fn router_attempts(router: &pool::PoolRouter) -> usize {
+    router.max_attempts()
 }
 
 /// Wraps a sandbox so the agent gets the proxy environment instead of real keys, and a

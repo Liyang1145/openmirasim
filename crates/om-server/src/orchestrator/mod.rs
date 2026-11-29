@@ -172,12 +172,14 @@ impl Orchestrator {
     async fn session_sandbox(
         &self,
         id: &SessionId,
+        space: &SpaceId,
         config: &SessionConfig,
     ) -> CoreResult<(Arc<dyn Sandbox>, Option<SessionGrant>)> {
         let sandbox = self.scoped_sandbox(id, config).await?;
         match &self.key_proxy {
             Some(proxy) => {
-                let grant = proxy.grant(id)?;
+                // Bound to the space so its subscription pools apply.
+                let grant = proxy.grant_in_space(id, space)?;
                 Ok((Arc::new(ProxyEnvSandbox::new(sandbox, &grant)), Some(grant)))
             }
             None => Ok((sandbox, None)),
@@ -452,7 +454,10 @@ impl Orchestrator {
         }
         self.hub.publish(std::slice::from_ref(&event));
         let reservation = self.reserve(&summary.id)?;
-        let (sandbox, grant) = match self.session_sandbox(&summary.id, &config).await {
+        let (sandbox, grant) = match self
+            .session_sandbox(&summary.id, &summary.space_id, &config)
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 let failed = self
@@ -510,7 +515,9 @@ impl Orchestrator {
         let summary = self.db.get_session(id).await?;
         summary.status.transition(SessionStatus::Starting)?;
         let harness = self.harness_for(&summary.config.harness_id)?;
-        let (sandbox, grant) = self.session_sandbox(&summary.id, &summary.config).await?;
+        let (sandbox, grant) = self
+            .session_sandbox(&summary.id, &summary.space_id, &summary.config)
+            .await?;
         let resume = summary
             .native_session_id
             .clone()

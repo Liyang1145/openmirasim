@@ -16,11 +16,13 @@ pub use members::{Authorize, TOKEN_TOUCH_INTERVAL_MS};
 mod goals;
 pub use goals::TurnContext;
 mod migrations;
+mod pools;
 mod schedules;
 #[cfg(test)]
 mod tests;
 mod workspaces;
 
+pub use pools::{AccountChange, PoolSnapshot, StoredAccountState, StoredPoolAccount};
 pub use workspaces::{StoredWorkspace, StoredWorktree};
 
 use om_core::approval::{ApprovalDecision, ApprovalRecord, ApprovalStatus};
