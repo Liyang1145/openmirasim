@@ -45,6 +45,9 @@ pub(super) fn space_of(target: &str, actor: &str) -> String {
             (SELECT space_id FROM schedules WHERE id = {target}),
             (SELECT space_id FROM dispatches WHERE id = {target}),
             (SELECT space_id FROM workspaces WHERE id = {target}),
+            (SELECT space_id FROM subscription_pools WHERE id = {target}),
+            (SELECT p.space_id FROM pool_accounts a JOIN subscription_pools p ON p.id = a.pool_id
+              WHERE a.id = {target}),
             (SELECT space_id FROM members WHERE id = {actor}))"
     )
 }

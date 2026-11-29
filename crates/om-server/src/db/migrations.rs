@@ -217,4 +217,55 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ALTER TABLE dispatches ADD COLUMN from_turn_id TEXT;
     CREATE INDEX dispatches_from_turn ON dispatches(from_session, from_turn_id);
     "#,
+    // v9 (Phase 5A): subscription pools. Account secrets (key + optional egress proxy)
+    // are stored only as AEAD ciphertext bound to the account id; routing state is kept
+    // so a restart does not hammer accounts that were rate-limited.
+    r#"
+    CREATE TABLE subscription_pools (
+        id                   TEXT PRIMARY KEY,
+        space_id             TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        name                 TEXT NOT NULL,
+        provider             TEXT NOT NULL,
+        strategy             TEXT NOT NULL,
+        drain_threshold_pct  INTEGER NOT NULL CHECK (drain_threshold_pct BETWEEN 1 AND 100),
+        sticky_ttl_secs      INTEGER NOT NULL CHECK (sticky_ttl_secs >= 0),
+        fallback_pool_id     TEXT REFERENCES subscription_pools(id) ON DELETE SET NULL,
+        is_default           INTEGER NOT NULL DEFAULT 0,
+        enabled              INTEGER NOT NULL DEFAULT 1,
+        created_at           INTEGER NOT NULL,
+        updated_at           INTEGER NOT NULL,
+        UNIQUE (space_id, name),
+        CHECK (fallback_pool_id IS NULL OR fallback_pool_id <> id)
+    );
+    CREATE UNIQUE INDEX subscription_pools_default
+        ON subscription_pools(space_id, provider) WHERE is_default = 1;
+
+    CREATE TABLE pool_accounts (
+        id                      TEXT PRIMARY KEY,
+        pool_id                 TEXT NOT NULL REFERENCES subscription_pools(id) ON DELETE CASCADE,
+        label                   TEXT NOT NULL,
+        priority                INTEGER NOT NULL CHECK (priority >= 0),
+        kind                    TEXT NOT NULL,
+        secret_ciphertext       TEXT NOT NULL,
+        upstream_base_url       TEXT,
+        has_egress_proxy        INTEGER NOT NULL DEFAULT 0,
+        max_concurrency         INTEGER NOT NULL CHECK (max_concurrency BETWEEN 1 AND 256),
+        soft_limit_requests_5h  INTEGER CHECK (soft_limit_requests_5h IS NULL OR soft_limit_requests_5h > 0),
+        enabled                 INTEGER NOT NULL DEFAULT 1,
+        created_at              INTEGER NOT NULL,
+        updated_at              INTEGER NOT NULL,
+        CHECK ((kind = 'external_relay') = (upstream_base_url IS NOT NULL))
+    );
+    CREATE INDEX pool_accounts_order ON pool_accounts(pool_id, priority, id);
+
+    CREATE TABLE pool_account_states (
+        account_id          TEXT PRIMARY KEY REFERENCES pool_accounts(id) ON DELETE CASCADE,
+        state               TEXT NOT NULL,
+        window_used_pct     REAL,
+        window_started_at   INTEGER,
+        requests_in_window  INTEGER NOT NULL DEFAULT 0,
+        last_used_at        INTEGER,
+        updated_at          INTEGER NOT NULL
+    );
+    "#,
 ];

@@ -227,7 +227,7 @@ impl Authorize {
 /// Runs `auth` against the actor's current row (and optional device token): it must be
 /// active, usable, and in the target's space (other spaces look like `NotFound`).
 /// Returns the caller's token expiry ceiling when authenticated via a device token.
-fn authorize_in(
+pub(super) fn authorize_in(
     conn: &Connection,
     auth: Option<Authorize>,
     space: &SpaceId,

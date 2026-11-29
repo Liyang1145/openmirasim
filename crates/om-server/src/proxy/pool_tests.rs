@@ -1,0 +1,802 @@
+//! Subscription pools end to end: database, router and proxy failover.
+
+use super::crypto::CredentialCipher;
+use super::pool::{AcquireError, PoolRouter, PoolRouterConfig};
+use super::*;
+use crate::db::{Authorize, Db};
+use om_core::auth::{MemberRecord, Role};
+use om_core::ids::{MemberId, PoolId};
+use om_core::subscription_pool::{
+    AddPoolAccountRequest, CreatePoolRequest, PoolAccountKind, PoolAccountState, PoolStrategy,
+    ReorderPoolAccountsRequest, SubscriptionPoolDetail, UpdatePoolAccountRequest,
+    UpdatePoolRequest,
+};
+use std::collections::HashSet;
+use std::sync::Mutex as StdMutex;
+
+const KEY_HEX: &str = "8f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0";
+
+/// `key -> (status, headers)`.
+type Answers = HashMap<String, (u16, Vec<(String, String)>)>;
+
+/// Per-key canned answers: `key -> (status, headers)`; unknown keys get 200.
+#[derive(Clone, Default)]
+struct Upstream {
+    answers: Arc<StdMutex<Answers>>,
+    /// Keys in the order they were used.
+    seen: Arc<StdMutex<Vec<String>>>,
+    paths: Arc<StdMutex<Vec<String>>>,
+}
+
+impl Upstream {
+    fn answer(&self, key: &str, status: u16, headers: &[(&str, &str)]) {
+        self.answers.lock().unwrap().insert(
+            key.into(),
+            (
+                status,
+                headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+        );
+    }
+
+    fn take_seen(&self) -> Vec<String> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+async fn upstream() -> (String, Upstream) {
+    let up = Upstream::default();
+    let state = up.clone();
+    let app = Router::new().fallback(any(move |req: Request| {
+        let state = state.clone();
+        async move {
+            let key = req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            state.seen.lock().unwrap().push(key.clone());
+            state.paths.lock().unwrap().push(req.uri().to_string());
+            let (status, headers) = state
+                .answers
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or((200, Vec::new()));
+            let mut resp = Response::builder().status(status);
+            for (k, v) in headers {
+                resp = resp.header(k, v);
+            }
+            resp.body(Body::from(format!("answered by {key}"))).unwrap()
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), up)
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    db: Db,
+    space: SpaceId,
+    owner: MemberRecord,
+    router: Arc<PoolRouter>,
+    proxy: KeyProxy,
+    up: Upstream,
+    up_url: String,
+    http: reqwest::Client,
+    _task: JoinHandle<()>,
+}
+
+fn owner_auth(m: &MemberRecord) -> Authorize {
+    Authorize::new(m.id.clone(), |_, _| Ok(()))
+}
+
+async fn setup() -> Fx {
+    setup_with(PoolRouterConfig::default()).await
+}
+
+async fn setup_with(config: PoolRouterConfig) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("om.db")).unwrap();
+    let space = db.ensure_space("team").await.unwrap();
+    let (owner, _) = db
+        .bootstrap_owner(&space, "owner", "h-owner".into(), "t")
+        .await
+        .unwrap()
+        .unwrap();
+    let (up_url, up) = upstream().await;
+    let cipher = CredentialCipher::from_hex(KEY_HEX).unwrap();
+    let router = PoolRouter::load(db.clone(), cipher, config, ["anthropic".to_string()])
+        .await
+        .unwrap();
+    let (proxy, task) = KeyProxy::start_with_pools(
+        ProxyConfig {
+            providers: vec![ProviderConfig::pooled(
+                "anthropic",
+                ProviderKind::Anthropic,
+                &up_url,
+            )],
+            use_system_proxy: false,
+            ..ProxyConfig::default()
+        },
+        "127.0.0.1:0".parse().unwrap(),
+        Some(router.clone()),
+    )
+    .await
+    .unwrap();
+    Fx {
+        _dir: dir,
+        db,
+        space,
+        owner,
+        router,
+        proxy,
+        up,
+        up_url,
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        _task: task,
+    }
+}
+
+fn add_req(label: &str, key: &str) -> AddPoolAccountRequest {
+    AddPoolAccountRequest {
+        label: label.into(),
+        kind: PoolAccountKind::ApiKey,
+        api_key: key.into(),
+        priority: None,
+        upstream_base_url: None,
+        egress_proxy_url: None,
+        max_concurrency: None,
+        soft_limit_requests_5h: None,
+    }
+}
+
+fn pool_req(name: &str) -> CreatePoolRequest {
+    CreatePoolRequest {
+        name: name.into(),
+        provider: "anthropic".into(),
+        strategy: None,
+        drain_threshold_pct: None,
+        sticky_ttl_secs: None,
+        fallback_pool_id: None,
+        make_default: None,
+    }
+}
+
+impl Fx {
+    fn auth(&self) -> Authorize {
+        owner_auth(&self.owner)
+    }
+
+    /// A pool named `name` with one account per key, in order.
+    async fn pool(&self, name: &str, keys: &[&str]) -> PoolId {
+        let d = self
+            .router
+            .create_pool(&self.space, pool_req(name), self.auth())
+            .await
+            .unwrap();
+        for k in keys {
+            self.router
+                .add_account(&d.pool.id, add_req(k, k), self.auth())
+                .await
+                .unwrap();
+        }
+        d.pool.id
+    }
+
+    fn detail(&self, id: &PoolId) -> SubscriptionPoolDetail {
+        self.router.detail(&self.space, id).unwrap()
+    }
+
+    fn state_of(&self, id: &PoolId, label: &str) -> PoolAccountState {
+        self.detail(id)
+            .accounts
+            .into_iter()
+            .find(|a| a.account.label == label)
+            .unwrap()
+            .state
+    }
+
+    fn account_id(&self, id: &PoolId, label: &str) -> PoolAccountId {
+        self.detail(id)
+            .accounts
+            .into_iter()
+            .find(|a| a.account.label == label)
+            .unwrap()
+            .account
+            .id
+    }
+
+    /// One request as a session of this space; returns (status, body).
+    async fn call(&self, session: &SessionId) -> (u16, String, HeaderMap) {
+        let grant = self.proxy.grant_in_space(session, &self.space).unwrap();
+        self.call_with(&grant).await
+    }
+
+    async fn call_with(&self, grant: &SessionGrant) -> (u16, String, HeaderMap) {
+        let resp = self
+            .http
+            .post(format!(
+                "http://{}/p/anthropic/v1/messages",
+                self.proxy.addr()
+            ))
+            .header("x-api-key", &grant.token)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        (status, resp.text().await.unwrap(), headers)
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_account_fails_over_and_comes_back() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let mut events = fx.router.subscribe();
+    let s = SessionId::new();
+
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (200, "answered by key-a"));
+    assert_eq!(fx.up.take_seen(), ["key-a"]);
+
+    fx.up.answer("key-a", 429, &[("retry-after", "1")]);
+    let (status, body, _) = fx.call(&s).await;
+    // Same request replayed on B before anything reached the agent.
+    assert_eq!((status, body.as_str()), (200, "answered by key-b"));
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
+    assert!(matches!(
+        fx.state_of(&pool, "key-a"),
+        PoolAccountState::Exhausted { .. }
+    ));
+    let ev = events.recv().await.unwrap();
+    assert_eq!(ev.reason, "upstream_429");
+    assert_eq!(ev.to_account_id, Some(fx.account_id(&pool, "key-b")));
+
+    // A stays out while cooling down.
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-b"]);
+    let d = fx.detail(&pool);
+    assert!(d.accounts[1].active && !d.accounts[0].active);
+
+    // ... and is used again once its reset time passes.
+    fx.up.answer("key-a", 200, &[]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a"]);
+    assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
+}
+
+#[tokio::test]
+async fn usage_over_threshold_drains_after_answering() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let s = SessionId::new();
+    fx.up.answer(
+        "key-a",
+        200,
+        &[
+            ("anthropic-ratelimit-tokens-limit", "1000"),
+            ("anthropic-ratelimit-tokens-remaining", "30"),
+        ],
+    );
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (200, "answered by key-a"));
+    match fx.state_of(&pool, "key-a") {
+        PoolAccountState::Draining { until, .. } => assert!(until > om_core::now_ms()),
+        other => panic!("{other:?}"),
+    }
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
+    let d = fx.detail(&pool);
+    assert_eq!(d.accounts[0].window_used_pct, Some(97.0));
+}
+
+#[tokio::test]
+async fn rejected_key_fails_over_until_reset_or_replaced() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let s = SessionId::new();
+    fx.up.answer("key-a", 401, &[]);
+    let (status, _, _) = fx.call(&s).await;
+    assert_eq!(status, 200);
+    assert!(matches!(
+        fx.state_of(&pool, "key-a"),
+        PoolAccountState::AuthFailed { .. }
+    ));
+    fx.up.take_seen();
+
+    // Replacing the key clears the state and uses the new key.
+    let a = fx.account_id(&pool, "key-a");
+    fx.router
+        .update_account(
+            &a,
+            UpdatePoolAccountRequest {
+                api_key: Some("key-a2".into()),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a2"]);
+
+    // An admin reset also brings an account back.
+    fx.up.answer("key-a2", 403, &[]);
+    fx.call(&s).await;
+    fx.up.answer("key-a2", 200, &[]);
+    fx.router.reset_account(&pool, &a, fx.auth()).await.unwrap();
+    fx.up.take_seen();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a2"]);
+}
+
+#[tokio::test]
+async fn all_accounts_out_passes_the_last_answer_then_answers_429() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let s = SessionId::new();
+    fx.up.answer("key-a", 429, &[("retry-after", "30")]);
+    fx.up.answer("key-b", 529, &[("retry-after", "60")]);
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (529, "answered by key-b"));
+    let (status, body, headers) = fx.call(&s).await;
+    assert_eq!(status, 429);
+    assert!(body.contains("om_proxy_error"), "{body}");
+    let retry: i64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((25..=31).contains(&retry), "{retry}");
+    assert!(fx.detail(&pool).next_recovery_at.is_some());
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
+}
+
+#[tokio::test]
+async fn fallback_pool_takes_over_when_primary_is_out() {
+    let fx = setup().await;
+    let backup = fx.pool("backup", &["key-c"]).await;
+    let primary = fx.pool("primary", &["key-a"]).await;
+    // `backup` was first, so it is the default; make `primary` the default with a fallback.
+    fx.router
+        .update_pool(
+            &primary,
+            UpdatePoolRequest {
+                fallback_pool_id: Some(backup.clone()),
+                make_default: Some(true),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    assert!(!fx.detail(&backup).pool.is_default);
+    let s = SessionId::new();
+    fx.up.answer("key-a", 429, &[]);
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (200, "answered by key-c"));
+
+    // Cycles and cross-provider / self fallbacks are refused.
+    let err = fx
+        .router
+        .update_pool(
+            &backup,
+            UpdatePoolRequest {
+                fallback_pool_id: Some(primary.clone()),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidInput(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn relay_accounts_use_their_own_base_url() {
+    let fx = setup().await;
+    let (relay_url, relay) = upstream().await;
+    let d = fx
+        .router
+        .create_pool(&fx.space, pool_req("relay"), fx.auth())
+        .await
+        .unwrap();
+    let mut req = add_req("relay", "relay-key");
+    req.kind = PoolAccountKind::ExternalRelay;
+    req.upstream_base_url = Some(format!("{relay_url}/gw/"));
+    fx.router
+        .add_account(&d.pool.id, req, fx.auth())
+        .await
+        .unwrap();
+    fx.call(&SessionId::new()).await;
+    assert_eq!(relay.take_seen(), ["relay-key"]);
+    assert_eq!(*relay.paths.lock().unwrap(), ["/gw/v1/messages"]);
+    assert!(fx.up.take_seen().is_empty());
+    assert_eq!(
+        fx.detail(&d.pool.id).accounts[0].account.upstream_base_url,
+        Some(format!("{relay_url}/gw"))
+    );
+
+    // Relay URLs with credentials, api_key accounts with URLs and bad egress proxies
+    // are refused.
+    let mut bad = add_req("x", "k");
+    bad.kind = PoolAccountKind::ExternalRelay;
+    bad.upstream_base_url = Some("http://user:pw@relay.test".into());
+    assert!(
+        fx.router
+            .add_account(&d.pool.id, bad, fx.auth())
+            .await
+            .is_err()
+    );
+    let mut bad = add_req("x", "k");
+    bad.upstream_base_url = Some("http://relay.test".into());
+    assert!(
+        fx.router
+            .add_account(&d.pool.id, bad, fx.auth())
+            .await
+            .is_err()
+    );
+    let mut bad = add_req("x", "k");
+    bad.egress_proxy_url = Some("ftp://proxy.test".into());
+    assert!(
+        fx.router
+            .add_account(&d.pool.id, bad, fx.auth())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn sessions_without_a_pool_get_503_for_pool_only_providers() {
+    let fx = setup().await;
+    // No pool in this space yet.
+    let (status, _, _) = fx.call(&SessionId::new()).await;
+    assert_eq!(status, 503);
+    fx.pool("team", &["key-a"]).await;
+    // A grant without a space never uses pools.
+    let grant = fx.proxy.grant(&SessionId::new()).unwrap();
+    let (status, _, _) = fx.call_with(&grant).await;
+    assert_eq!(status, 503);
+    // Another space does not see this space's pool.
+    let other = fx.db.ensure_space("other").await.unwrap();
+    let grant = fx.proxy.grant_in_space(&SessionId::new(), &other).unwrap();
+    let (status, _, _) = fx.call_with(&grant).await;
+    assert_eq!(status, 503);
+    assert!(fx.up.take_seen().is_empty());
+}
+
+#[tokio::test]
+async fn sticky_sessions_keep_their_account_and_busy_accounts_are_skipped() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    fx.router
+        .update_pool(
+            &pool,
+            UpdatePoolRequest {
+                strategy: Some(PoolStrategy::StickyThenDrain),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    for label in ["key-a", "key-b"] {
+        let id = fx.account_id(&pool, label);
+        fx.router
+            .update_account(
+                &id,
+                UpdatePoolAccountRequest {
+                    max_concurrency: Some(1),
+                    ..Default::default()
+                },
+                fx.auth(),
+            )
+            .await
+            .unwrap();
+    }
+    let none = HashSet::new();
+    let (s1, s2) = (SessionId::new(), SessionId::new());
+    let l1 = fx.router.acquire(&pool, &s1, &none).unwrap();
+    assert_eq!(l1.account_id, fx.account_id(&pool, "key-a"));
+    // A is busy: s2 goes to B and sticks there.
+    let l2 = fx.router.acquire(&pool, &s2, &none).unwrap();
+    assert_eq!(l2.account_id, fx.account_id(&pool, "key-b"));
+    // Both busy.
+    assert_eq!(
+        fx.router
+            .acquire(&pool, &SessionId::new(), &none)
+            .unwrap_err(),
+        AcquireError::Busy
+    );
+    drop((l1, l2));
+    let l2 = fx.router.acquire(&pool, &s2, &none).unwrap();
+    assert_eq!(l2.account_id, fx.account_id(&pool, "key-b"));
+    assert_eq!(fx.detail(&pool).accounts[1].in_flight, 1);
+    drop(l2);
+    assert_eq!(fx.detail(&pool).accounts[1].in_flight, 0);
+}
+
+#[tokio::test]
+async fn local_request_cap_exhausts_until_window_end() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let a = fx.account_id(&pool, "key-a");
+    fx.router
+        .update_account(
+            &a,
+            UpdatePoolAccountRequest {
+                soft_limit_requests_5h: Some(2),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    let s = SessionId::new();
+    for _ in 0..3 {
+        fx.call(&s).await;
+    }
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-a", "key-b"]);
+    match fx.state_of(&pool, "key-a") {
+        PoolAccountState::Exhausted { until, .. } => {
+            assert!(until > om_core::now_ms() + pool::WINDOW_MS - 60_000)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn state_and_secrets_survive_a_restart_encrypted() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &[]).await;
+    // Labels must not be the key, or the plaintext check below is meaningless.
+    for (label, key) in [("first", "sk-very-secret-a"), ("second", "key-b")] {
+        fx.router
+            .add_account(&pool, add_req(label, key), fx.auth())
+            .await
+            .unwrap();
+    }
+    fx.up
+        .answer("sk-very-secret-a", 429, &[("retry-after", "600")]);
+    fx.call(&SessionId::new()).await;
+    // Let the background state save land.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The key is only stored encrypted.
+    let raw = std::fs::read(fx.db.path()).unwrap();
+    let wal = std::fs::read(fx.db.path().with_extension("db-wal")).unwrap_or_default();
+    for bytes in [&raw, &wal] {
+        assert!(
+            !bytes
+                .windows(b"sk-very-secret-a".len())
+                .any(|w| w == b"sk-very-secret-a")
+        );
+    }
+
+    let cipher = CredentialCipher::from_hex(KEY_HEX).unwrap();
+    let again = PoolRouter::load(
+        fx.db.clone(),
+        cipher,
+        PoolRouterConfig::default(),
+        ["anthropic".to_string()],
+    )
+    .await
+    .unwrap();
+    let d = again.detail(&fx.space, &pool).unwrap();
+    assert!(matches!(
+        d.accounts[0].state,
+        PoolAccountState::Exhausted { .. }
+    ));
+    assert!(d.accounts[1].active);
+
+    // With the wrong key nothing decrypts: accounts load as AuthFailed, startup works.
+    let wrong = CredentialCipher::from_hex(&KEY_HEX.replace("8f", "9f")).unwrap();
+    let broken = PoolRouter::load(
+        fx.db.clone(),
+        wrong,
+        PoolRouterConfig::default(),
+        ["anthropic".to_string()],
+    )
+    .await
+    .unwrap();
+    let d = broken.detail(&fx.space, &pool).unwrap();
+    assert!(
+        d.accounts
+            .iter()
+            .all(|a| matches!(a.state, PoolAccountState::AuthFailed { .. }))
+    );
+    assert_eq!(
+        broken
+            .acquire(&pool, &SessionId::new(), &HashSet::new())
+            .unwrap_err(),
+        AcquireError::Exhausted { retry_at: None }
+    );
+}
+
+#[tokio::test]
+async fn only_owners_of_the_space_manage_pools() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a"]).await;
+    let admin = fx
+        .db
+        .create_member(&fx.space, "admin", Role::Admin, None)
+        .await
+        .unwrap();
+    let as_admin = || Authorize::new(admin.id.clone(), |_, _| Ok(()));
+    let err = fx
+        .router
+        .create_pool(&fx.space, pool_req("x"), as_admin())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Forbidden(_)), "{err:?}");
+    let err = fx
+        .router
+        .add_account(&pool, add_req("x", "k"), as_admin())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Forbidden(_)), "{err:?}");
+    let a = fx.account_id(&pool, "key-a");
+    assert!(
+        fx.router
+            .reset_account(&pool, &a, as_admin())
+            .await
+            .is_err()
+    );
+
+    // An owner of another space sees nothing here.
+    let other = fx.db.ensure_space("other").await.unwrap();
+    let (stranger, _) = fx
+        .db
+        .bootstrap_owner(&other, "o", "h-other".into(), "t")
+        .await
+        .unwrap()
+        .unwrap();
+    let err = fx
+        .router
+        .delete_pool(&pool, owner_auth(&stranger))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+    assert!(fx.router.detail(&other, &pool).is_err());
+    // ... and cannot point its pools at this one.
+    let mut req = pool_req("theirs");
+    req.fallback_pool_id = Some(pool.clone());
+    let err = fx
+        .router
+        .create_pool(&other, req, owner_auth(&stranger))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err:?}");
+
+    // A disabled owner can no longer act.
+    let unknown = Authorize::new(MemberId::new(), |_, _| Ok(()));
+    assert!(fx.router.delete_pool(&pool, unknown).await.is_err());
+
+    // Unknown providers are refused.
+    let mut req = pool_req("y");
+    req.provider = "nope".into();
+    assert!(
+        fx.router
+            .create_pool(&fx.space, req, fx.auth())
+            .await
+            .is_err()
+    );
+
+    // Every change is audited in the space.
+    let audit = fx.db.list_audit(&fx.space, None, 50).await.unwrap();
+    for action in ["pool.created", "pool.account_added"] {
+        assert!(audit.iter().any(|e| e.action == action), "{action}");
+    }
+    assert!(
+        fx.db
+            .list_audit(&other, None, 50)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| !e.action.starts_with("pool.") || e.target.as_deref() != Some(pool.as_str()))
+    );
+}
+
+#[tokio::test]
+async fn reorder_switch_and_delete() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b", "key-c"]).await;
+    let (a, b, c) = (
+        fx.account_id(&pool, "key-a"),
+        fx.account_id(&pool, "key-b"),
+        fx.account_id(&pool, "key-c"),
+    );
+    // Must list every account exactly once.
+    for ids in [
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), a.clone(), b.clone()],
+    ] {
+        assert!(
+            fx.router
+                .reorder(
+                    &pool,
+                    ReorderPoolAccountsRequest { account_ids: ids },
+                    fx.auth()
+                )
+                .await
+                .is_err()
+        );
+    }
+    fx.router
+        .reorder(
+            &pool,
+            ReorderPoolAccountsRequest {
+                account_ids: vec![c.clone(), a.clone(), b.clone()],
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    let s = SessionId::new();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-c"]);
+
+    fx.router.switch_away(&pool, &c, fx.auth()).await.unwrap();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a"]);
+    assert!(matches!(
+        fx.state_of(&pool, "key-c"),
+        PoolAccountState::Draining { .. }
+    ));
+
+    fx.router.delete_account(&a, fx.auth()).await.unwrap();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-b"]);
+
+    // Deleting the default pool makes the next one the default.
+    let second = fx.pool("second", &["key-d"]).await;
+    assert!(!fx.detail(&second).pool.is_default);
+    fx.router.delete_pool(&pool, fx.auth()).await.unwrap();
+    assert!(fx.detail(&second).pool.is_default);
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-d"]);
+    assert_eq!(fx.router.list(&fx.space).len(), 1);
+    let _ = &fx.up_url;
+}
+
+#[tokio::test]
+async fn disabled_accounts_and_pools_take_no_traffic() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let a = fx.account_id(&pool, "key-a");
+    fx.router
+        .update_account(
+            &a,
+            UpdatePoolAccountRequest {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    let s = SessionId::new();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-b"]);
+    fx.router
+        .update_pool(
+            &pool,
+            UpdatePoolRequest {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    let (status, _, _) = fx.call(&s).await;
+    assert_eq!(status, 503);
+}
