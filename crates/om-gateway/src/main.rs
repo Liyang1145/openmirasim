@@ -6,6 +6,10 @@
 //! - `OM_GATEWAY_HOST_SECRETS`: comma-separated SHA-256 hex digests of the registration
 //!   secrets servers may use (`om-gateway digest <secret>` prints one)
 //! - `OM_GATEWAY_MAX_STREAMS`: streams per server at once (default 256)
+//! - `OM_GATEWAY_CLIENT_TICKETS`: comma-separated SHA-256 digests of client tickets; when set, clients must present one (it rides in the connection code, from the server's `OM_GATEWAY_CLIENT_TICKET`)
+//! - `OM_GATEWAY_CLIENT_RATE`: new client streams per address per minute (default 120)
+//! - `OM_GATEWAY_CLIENT_CONCURRENT`: client streams per address at once (default 64)
+//! - `OM_GATEWAY_TRUST_FORWARDED_FOR`: `1` behind a proxy that sets `X-Forwarded-For`
 //!
 //! `om-gateway new-secret` prints a fresh secret and its digest.
 
@@ -63,13 +67,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(n) = std::env::var("OM_GATEWAY_MAX_STREAMS") {
         config.max_streams_per_host = n.parse()?;
     }
+    config.client_ticket_digests = std::env::var("OM_GATEWAY_CLIENT_TICKETS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if let Ok(n) = std::env::var("OM_GATEWAY_CLIENT_RATE") {
+        config.client_streams_per_minute = n.parse()?;
+    }
+    if let Ok(n) = std::env::var("OM_GATEWAY_CLIENT_CONCURRENT") {
+        config.client_streams_per_ip = n.parse()?;
+    }
+    config.trust_forwarded_for = matches!(
+        std::env::var("OM_GATEWAY_TRUST_FORWARDED_FOR").as_deref(),
+        Ok("1" | "true")
+    );
     let gateway = Gateway::new(config);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "om-gateway listening");
-    axum::serve(listener, gateway.router())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    axum::serve(
+        listener,
+        gateway
+            .router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
     Ok(())
 }

@@ -15,10 +15,18 @@
 //!   is refused.
 //! - `GET /healthz`.
 //!
+//! Abuse limits on the client side: each address may open `client_streams_per_minute`
+//! new streams (a token bucket) and hold `client_streams_per_ip` at once; beyond that it
+//! gets `429`. With `client_ticket_digests` set, a client must also present one of those
+//! tickets (it rides in the connection code), so a scanner that only knows a host id is
+//! turned away at the gateway. Behind a reverse proxy set `trust_forwarded_for` so the
+//! limits apply to the real client address (`X-Forwarded-For`, rightmost entry).
+//!
 //! Registration secrets are configured by their SHA-256 ([`om_tunnel::secret_digest`]).
 //! Run it on plain HTTP behind a TLS terminator (Caddy, nginx) on 443, or with `wss`
 //! through a CDN: it is ordinary WebSocket traffic.
 
+use axum::extract::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -29,8 +37,9 @@ use futures::{SinkExt, StreamExt};
 use om_tunnel::{CLIENT_PATH, HOST_CONTROL_PATH, HOST_DATA_PATH, Open};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 
@@ -48,6 +57,14 @@ pub struct GatewayConfig {
     pub host_secret_digests: Vec<String>,
     /// Streams one server may have open or pending at once.
     pub max_streams_per_host: usize,
+    /// SHA-256 hex digests of client tickets; empty means clients need none.
+    pub client_ticket_digests: Vec<String>,
+    /// New client streams one address may open per minute (burst of the same size).
+    pub client_streams_per_minute: u32,
+    /// Client streams one address may hold open at once.
+    pub client_streams_per_ip: usize,
+    /// Take the client address from `X-Forwarded-For` (only behind a proxy that sets it).
+    pub trust_forwarded_for: bool,
 }
 
 impl Default for GatewayConfig {
@@ -55,9 +72,23 @@ impl Default for GatewayConfig {
         Self {
             host_secret_digests: Vec::new(),
             max_streams_per_host: 256,
+            client_ticket_digests: Vec::new(),
+            client_streams_per_minute: 120,
+            client_streams_per_ip: 64,
+            trust_forwarded_for: false,
         }
     }
 }
+
+/// One client address's budget.
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+    active: usize,
+}
+
+/// Addresses tracked before idle full buckets are swept.
+const MAX_TRACKED_ADDRESSES: usize = 10_000;
 
 struct Host {
     generation: u64,
@@ -71,6 +102,7 @@ struct Inner {
     /// stream id -> (host id, where the server's half goes)
     pending: HashMap<String, (String, oneshot::Sender<WebSocket>)>,
     next_generation: u64,
+    clients: HashMap<IpAddr, Bucket>,
 }
 
 /// Shared gateway state.
@@ -93,18 +125,58 @@ impl Gateway {
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
-        let Some(secret) = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-        else {
-            return false;
-        };
-        let digest = om_tunnel::secret_digest(secret.trim());
-        self.config
-            .host_secret_digests
-            .iter()
-            .any(|d| bool::from(d.as_bytes().ct_eq(digest.as_bytes())))
+        bearer_matches(headers, &self.config.host_secret_digests)
+    }
+
+    fn ticket_ok(&self, headers: &HeaderMap) -> bool {
+        self.config.client_ticket_digests.is_empty()
+            || bearer_matches(headers, &self.config.client_ticket_digests)
+    }
+
+    /// The client's address: the socket's, or the proxy's `X-Forwarded-For` when trusted.
+    fn client_ip(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
+        if self.config.trust_forwarded_for
+            && let Some(ip) = headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit(',').next())
+                .and_then(|v| v.trim().parse().ok())
+        {
+            return Some(ip);
+        }
+        peer.map(|p| p.ip())
+    }
+
+    /// Takes one stream from `ip`'s budget, or says why not.
+    fn admit(&self, ip: IpAddr) -> Result<ClientSlot, &'static str> {
+        let now = Instant::now();
+        let per_minute = f64::from(self.config.client_streams_per_minute.max(1));
+        let mut inner = self.lock();
+        if inner.clients.len() >= MAX_TRACKED_ADDRESSES {
+            inner.clients.retain(|_, b| {
+                b.active > 0 || now.duration_since(b.last) < Duration::from_secs(60)
+            });
+        }
+        let b = inner.clients.entry(ip).or_insert(Bucket {
+            tokens: per_minute,
+            last: now,
+            active: 0,
+        });
+        let refill = now.duration_since(b.last).as_secs_f64() * per_minute / 60.0;
+        b.tokens = (b.tokens + refill).min(per_minute);
+        b.last = now;
+        if b.active >= self.config.client_streams_per_ip {
+            return Err("too many open streams from this address");
+        }
+        if b.tokens < 1.0 {
+            return Err("too many new streams from this address; slow down");
+        }
+        b.tokens -= 1.0;
+        b.active += 1;
+        Ok(ClientSlot {
+            gw: self.clone(),
+            ip,
+        })
     }
 
     /// Ids of the servers registered now.
@@ -122,6 +194,34 @@ impl Gateway {
             .route(&format!("{HOST_DATA_PATH}/{{stream}}"), get(host_data))
             .route(&format!("{CLIENT_PATH}/{{host}}"), get(client))
             .with_state(self.clone())
+    }
+}
+
+fn bearer_matches(headers: &HeaderMap, digests: &[String]) -> bool {
+    let Some(secret) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let digest = om_tunnel::secret_digest(secret.trim());
+    digests
+        .iter()
+        .any(|d| bool::from(d.as_bytes().ct_eq(digest.as_bytes())))
+}
+
+/// One admitted client stream; gives its place back when dropped.
+struct ClientSlot {
+    gw: Gateway,
+    ip: IpAddr,
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        if let Some(b) = self.gw.lock().clients.get_mut(&self.ip) {
+            b.active = b.active.saturating_sub(1);
+        }
     }
 }
 
@@ -226,8 +326,23 @@ async fn host_data(
 async fn client(
     State(gw): State<Gateway>,
     Path(host): Path<String>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if !gw.ticket_ok(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "this gateway needs a client ticket",
+        )
+            .into_response();
+    }
+    let ip = gw.client_ip(&headers, peer.map(|p| (p.0).0));
+    // An address we cannot tell (no connect info) shares one budget.
+    let slot = match gw.admit(ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))) {
+        Ok(slot) => slot,
+        Err(why) => return (StatusCode::TOO_MANY_REQUESTS, why).into_response(),
+    };
     // Refuse before upgrading so a client learns at once that its server is away.
     let (control, stream_id, rx) = {
         let mut inner = gw.lock();
@@ -279,6 +394,7 @@ async fn client(
     ws.max_frame_size(MAX_FRAME)
         .max_message_size(MAX_FRAME)
         .on_upgrade(move |client| async move {
+            let _slot = slot;
             relay(client, server).await;
             release(&gw, &host, &stream_id);
         })

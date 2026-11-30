@@ -134,11 +134,17 @@ impl HostKey {
 
     /// The connection code for reaching this server through `gateway`.
     pub fn connect_code(&self, gateway: &str) -> String {
+        self.connect_code_with_ticket(gateway, None)
+    }
+
+    /// [`HostKey::connect_code`] for a gateway that asks clients for a ticket.
+    pub fn connect_code_with_ticket(&self, gateway: &str, ticket: Option<&str>) -> String {
         ConnectCode {
             gateway: gateway.trim_end_matches('/').to_string(),
             host: self.host_id(),
             key: self.public,
             invite: None,
+            ticket: ticket.map(str::to_owned),
         }
         .encode()
     }
@@ -160,6 +166,9 @@ pub struct ConnectCode {
     /// A team invite code (`omi_…`) riding along, so one paste both reaches the server
     /// and asks to join it. The invite keeps its own expiry, use limit and approval.
     pub invite: Option<String>,
+    /// The gateway's client ticket, when it asks for one: it keeps scanners off the
+    /// gateway, not out of the server (the Noise key does that).
+    pub ticket: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,6 +179,8 @@ struct CodeJson {
     pk: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tk: Option<String>,
 }
 
 impl ConnectCode {
@@ -180,6 +191,7 @@ impl ConnectCode {
             host: self.host.clone(),
             pk: B64.encode(self.key),
             inv: self.invite.clone(),
+            tk: self.ticket.clone(),
         })
         .expect("serializable");
         format!("{CODE_PREFIX}{}", B64.encode(json))
@@ -216,11 +228,18 @@ impl ConnectCode {
         {
             return Err("connection code carries an invalid invite".into());
         }
+        if c.tk
+            .as_ref()
+            .is_some_and(|t| t.is_empty() || t.len() > 256 || !t.is_ascii())
+        {
+            return Err("connection code carries an invalid gateway ticket".into());
+        }
         Ok(Self {
             gateway: c.gw.trim_end_matches('/').to_string(),
             host: c.host,
             key: pk,
             invite: c.inv,
+            ticket: c.tk,
         })
     }
 
@@ -369,7 +388,7 @@ async fn pump(ws: Ws, tcp: TcpStream, noise: StatelessTransportState) -> io::Res
 /// Opens one tunnel stream to the server the code names.
 pub async fn dial(code: &ConnectCode) -> io::Result<(Ws, StatelessTransportState)> {
     let url = format!("{}{CLIENT_PATH}/{}", code.gateway, code.host);
-    let mut ws = connect(&url, None).await?;
+    let mut ws = connect(&url, code.ticket.as_deref()).await?;
     let noise = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_initiator(&mut ws, code))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tunnel handshake timed out"))??;
@@ -537,6 +556,11 @@ mod tests {
         let back = ConnectCode::decode(&with.encode()).unwrap();
         assert_eq!(back.invite.as_deref(), Some("omi_abc"));
         assert_eq!(back.without_invite(), c);
+        let ticketed = key.connect_code_with_ticket("wss://gw.example.com", Some("tkt"));
+        assert_eq!(
+            ConnectCode::decode(&ticketed).unwrap().ticket.as_deref(),
+            Some("tkt")
+        );
         assert!(ConnectCode::decode("http://x").is_err());
     }
 

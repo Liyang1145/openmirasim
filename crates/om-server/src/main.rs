@@ -21,6 +21,7 @@
 //! - `OM_ANNOUNCE_READY`: `1`/`true` to print one `OM_READY {json}` line on stdout once listening (`addr` is the bound address, so `OM_BIND` may use port 0)
 //! - `OM_GATEWAY_URL`: `wss://` (or `ws://`) base URL of a private `om-gateway` to register with; clients then reach this server with its connection code (logged at startup, `GET /api/v1/connect-code`) without any open port
 //! - `OM_GATEWAY_SECRET` / `OM_GATEWAY_SECRET_FILE`: the gateway registration secret
+//! - `OM_GATEWAY_CLIENT_TICKET`: the gateway's client ticket, when it asks for one; it rides in the connection code
 //! - `OM_CORS_ORIGIN`: optional allowed CORS origin (e.g. `http://127.0.0.1:5173`)
 //! - `OM_SPACE_NAME`: default space name (default `default`)
 //! - `OM_EXTERNAL_AGENTS_FILE`: host-controlled JSON list of ACP programs shared with the default space
@@ -470,7 +471,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("OM_GATEWAY_URL must start with wss:// (or ws:// for testing)".into());
         }
         let key = om_tunnel::HostKey::load_or_create(&data_dir.join("host.key"))?;
-        let code = key.connect_code(&gateway);
+        let ticket = env_non_empty("OM_GATEWAY_CLIENT_TICKET");
+        let code = key.connect_code_with_ticket(&gateway, ticket.as_deref());
         tracing::info!(host = %key.host_id(), gateway = %gateway, "connection code: {code}");
         om_server::api::set_connect_code(code);
         // The tunnel arrives on loopback, whatever address the server listens on.
