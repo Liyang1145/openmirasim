@@ -3,8 +3,10 @@
 //! Provides system tray residency, native OS notifications, OS Keychain token storage,
 //! and multi-server profile switching around the shared `apps/web` workbench.
 
+pub mod local_server;
 pub mod profiles;
 
+use local_server::{LocalServer, LocalServerInfo};
 use profiles::{
     ServerProfile, delete_token_from_keychain, load_profiles, load_token_from_keychain,
     remove_profile, save_token_in_keychain, upsert_profile,
@@ -77,7 +79,9 @@ async fn save_server_profile(
     tauri::async_runtime::spawn_blocking(move || {
         let (list, evicted) = upsert_profile(&path, profile)?;
         for old_id in evicted {
-            let _ = delete_token_from_keychain(&old_id);
+            if old_id != local_server::LOCAL_PROFILE_ID {
+                let _ = delete_token_from_keychain(&old_id);
+            }
         }
         Ok::<_, String>(list)
     })
@@ -92,7 +96,11 @@ async fn delete_server_profile(
 ) -> Result<Vec<ServerProfile>, String> {
     let path = profiles_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        delete_token_from_keychain(&profile_id)?;
+        // The local server's Owner token is only ever shown once: removing its entry from
+        // the list keeps the token, and the next start lists it again.
+        if profile_id != local_server::LOCAL_PROFILE_ID {
+            delete_token_from_keychain(&profile_id)?;
+        }
         remove_profile(&path, &profile_id)
     })
     .await
@@ -118,6 +126,59 @@ async fn delete_profile_token(profile_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || delete_token_from_keychain(&profile_id))
         .await
         .map_err(|e| format!("delete token task failed: {e}"))?
+}
+
+/// Starts (or returns) the local om-server this shell supervises. On its first start the
+/// Owner token goes straight into the keychain under the `local` profile.
+#[tauri::command]
+async fn start_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+    let profiles = profiles_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let server = app.state::<LocalServer>();
+        let info = server.start(&root, |token| {
+            save_token_in_keychain(local_server::LOCAL_PROFILE_ID, token)
+        })?;
+        // The port changes between launches; the profile always points at the live one.
+        let (_, evicted) = upsert_profile(
+            &profiles,
+            ServerProfile {
+                id: info.profile_id.clone(),
+                name: "本机".into(),
+                server_url: info.server_url.clone(),
+                last_used_at: now_ms(),
+            },
+        )?;
+        for old_id in evicted {
+            if old_id != local_server::LOCAL_PROFILE_ID {
+                let _ = delete_token_from_keychain(&old_id);
+            }
+        }
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("start local server task failed: {e}"))?
+}
+
+#[tauri::command]
+fn local_server_status(app: AppHandle) -> Option<LocalServerInfo> {
+    app.state::<LocalServer>().status()
+}
+
+#[tauri::command]
+async fn stop_local_server(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<LocalServer>().stop())
+        .await
+        .map_err(|e| format!("stop local server task failed: {e}"))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[tauri::command]
@@ -162,6 +223,7 @@ fn show_main_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(LocalServer::default())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "打开工作台", true, None::<&str>)?;
@@ -216,7 +278,16 @@ pub fn run() {
             delete_profile_token,
             send_native_notification,
             update_tray_badge,
+            start_local_server,
+            local_server_status,
+            stop_local_server,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OpenMirasim desktop shell");
+        .build(tauri::generate_context!())
+        .expect("error while building OpenMirasim desktop shell")
+        .run(|app, event| {
+            // Quitting the shell stops the server it started.
+            if let tauri::RunEvent::Exit = event {
+                app.state::<LocalServer>().stop();
+            }
+        });
 }

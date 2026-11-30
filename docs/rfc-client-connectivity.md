@@ -1,6 +1,6 @@
 # RFC：客户端连接——本机自部署与私有节点网关
 
-状态：草案（第一阶段的服务端部分随本 RFC 一起提交）
+状态：草案。第一阶段（服务端与桌面端）随本 RFC 一起提交。
 
 ## 背景与目标
 
@@ -132,9 +132,9 @@ QUIC 和 WebTransport：很多网络会封 UDP，以后可以作为可选通道�
 
 ## 分期
 
-1. **本机 sidecar**：
-   - 服务端：免令牌引导、Host/Origin 校验、`OM_READY`、API 版本（本 PR）；
-   - 桌面端：sidecar 托管和钥匙串（交接给 Antigravity）。
+1. **本机 sidecar**（本 PR）：
+   - 服务端：免令牌引导、Host/Origin 校验、`OM_READY`、API 版本；
+   - 桌面端：`local_server.rs` 托管子进程，令牌存入钥匙串，连接页新增「使用本机服务端」，打包脚本 `scripts/bundle-om-server.sh` 与 `tauri.bundled.conf.json`。
 2. **连接码与证书或公钥固定**：局域网直连也能受益。
 3. **`om-gateway` 新 crate**：中继转发，`om host attach --gateway` 注册，端到端加密。
 4. **手机端**（Tauri mobile）：复用同一套配置和配对流程。
@@ -146,7 +146,7 @@ QUIC 和 WebTransport：很多网络会封 UDP，以后可以作为可选通道�
 | hark | 服务端引导与鉴权、`local_guard`、`om-gateway`、服务端的注册客户端 |
 | Antigravity | `apps/tauri`（sidecar、钥匙串、托盘、生命周期）、Web 连接页、om-cli 的 `host attach` 子命令 |
 
-## 给 Antigravity 的第一阶段交接
+## 第一阶段桌面端的实现要点（已实现，供后续维护）
 
 1. 在 `tauri.conf.json` 的 `bundle.externalBin` 里加入 `om-server`，按目标三元组命名。
 2. 首次启动：

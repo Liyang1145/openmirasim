@@ -163,6 +163,35 @@ export async function loadProfileTokenFromKeychain(
   }
 }
 
+/** Profile id of the om-server the desktop shell runs on this computer. */
+export const LOCAL_PROFILE_ID = "local";
+
+/** What the desktop shell reports about the local om-server it started. */
+export interface LocalServerInfo {
+  profileId: string;
+  serverUrl: string;
+  version: string;
+  api: number;
+  /** The server speaks an API version this client does not. */
+  needsUpgrade: boolean;
+}
+
+/**
+ * Starts (or reuses) the om-server the desktop shell supervises on this computer and
+ * returns where it listens with its Owner token, which the shell keeps in the keychain.
+ * Outside the desktop shell there is no local server to start.
+ */
+export async function startLocalServer(): Promise<{ info: LocalServerInfo; token: string }> {
+  const tauri = getTauriInternals();
+  if (!tauri) throw new Error("本机服务端只能在桌面端启动");
+  const info = await tauri.invoke<LocalServerInfo>("start_local_server");
+  const token = await loadProfileTokenFromKeychain(info.profileId);
+  if (!token) {
+    throw new Error("本机服务端的访问令牌不在系统钥匙串里，请删除本机数据后重新启动");
+  }
+  return { info, token };
+}
+
 /** Sends a native desktop notification when running inside Tauri v2. */
 export async function sendNativeDesktopNotification(
   title: string,
