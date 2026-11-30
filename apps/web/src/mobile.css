@@ -3,15 +3,29 @@
  * session as a chat thread of rounded bubbles and cards over a soft gradient, and a
  * floating composer at the bottom.
  */
+/*
+ * Device geometry. The Android shell overrides these with the real status/navigation bar
+ * sizes and the screen's bottom corner radius (desktop/device.ts); browsers use the
+ * safe-area insets.
+ */
+:root {
+  --sa-top: env(safe-area-inset-top, 0px);
+  --sa-bottom: env(safe-area-inset-bottom, 0px);
+  --sa-left: env(safe-area-inset-left, 0px);
+  --sa-right: env(safe-area-inset-right, 0px);
+  --sa-corner-bottom: 0px;
+}
+
 .mobile-nav {
   display: none;
 }
 
 @media (max-width: 768px) {
   .workbench {
-    --mobile-nav-h: 64px;
+    --mobile-nav-h: 54px;
+    --composer-gap: 10px;
     background: linear-gradient(180deg, #dfe8f3 0%, #cfdbea 55%, #c3cfdf 100%);
-    padding-top: calc(var(--mobile-nav-h) + env(safe-area-inset-top, 0px));
+    padding-top: calc(var(--mobile-nav-h) + var(--sa-top) + 18px);
   }
 
   [data-theme="dark"] .workbench,
@@ -24,9 +38,10 @@
     align-items: center;
     gap: 10px;
     position: fixed;
-    top: calc(10px + env(safe-area-inset-top, 0px));
-    left: 12px;
-    right: 12px;
+    /* Below the status bar, never under it. */
+    top: calc(var(--sa-top) + 8px);
+    left: calc(12px + var(--sa-left));
+    right: calc(12px + var(--sa-right));
     z-index: 25;
     pointer-events: none;
   }
@@ -141,7 +156,7 @@
 
   /* Chat thread */
   .stream-scroll {
-    padding: 8px 14px 120px;
+    padding: 8px calc(14px + var(--sa-right)) calc(120px + var(--sa-bottom)) calc(14px + var(--sa-left));
   }
 
   .stream-inner {
@@ -190,9 +205,9 @@
   /* Floating composer */
   .composer-wrap {
     position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    left: calc(var(--composer-gap) + var(--sa-left));
+    right: calc(var(--composer-gap) + var(--sa-right));
+    bottom: calc(var(--composer-gap) + var(--sa-bottom));
     padding: 0;
     background: transparent;
     border: 0;
@@ -200,7 +215,15 @@
   }
 
   .composer-box {
-    border-radius: 28px;
+    /*
+     * Concentric with the screen's bottom corners: the screen radius less the gap. A tall
+     * navigation bar (three buttons) lifts the composer away from the corner, so the
+     * radius eases back toward 28px.
+     */
+    border-radius: max(
+      28px,
+      calc(var(--sa-corner-bottom) - var(--composer-gap) - max(0px, var(--sa-bottom) - 24px))
+    );
     padding: 8px 10px 8px 18px;
     background: rgba(255, 255, 255, 0.78);
     backdrop-filter: blur(18px);

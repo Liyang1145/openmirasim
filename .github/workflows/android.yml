@@ -71,6 +71,10 @@ jobs:
         working-directory: apps/tauri
         run: python3 scripts/android-network-config.py src-tauri/gen/android/app/src/main
 
+      - name: Device-aware MainActivity (insets, screen corners, dark mode, accent)
+        working-directory: apps/tauri
+        run: python3 scripts/android-main-activity.py src-tauri/gen/android/app/src/main/java
+
       - name: Build APK
         working-directory: apps/tauri
         run: pnpm dlx @tauri-apps/cli@^2 android build --apk --debug --target aarch64 --ci

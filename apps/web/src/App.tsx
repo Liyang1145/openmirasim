@@ -20,6 +20,7 @@ import { ConnectView } from "./components/ConnectView";
 import { EventInspector } from "./components/EventInspector";
 import { HubConsole } from "./components/HubConsole";
 import { MobileNav, type MobileTab } from "./components/MobileNav";
+import { useDeviceTheme } from "./desktop/device";
 import { NewSessionModal } from "./components/NewSessionModal";
 import { SessionStream } from "./components/SessionStream";
 import { SessionBranches, type BranchTarget } from "./components/SessionBranches";
@@ -70,7 +71,8 @@ import {
 } from "./pwa/push";
 
 const AUTH_STORAGE_KEY = "openmirasim.auth.v1";
-const THEME_STORAGE_KEY = "openmirasim.theme.v1";
+/** The theme the member picked; without one the app follows the device. */
+const THEME_STORAGE_KEY = "openmirasim.theme_choice.v2";
 const ACTIVE_SESSION_KEY = "openmirasim.active_session.v1";
 
 interface SavedAuth {
@@ -93,14 +95,14 @@ function readSavedAuth(): SavedAuth | null {
   return null;
 }
 
-function readSavedTheme(): "dark" | "light" {
+function readSavedTheme(): "dark" | "light" | null {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === "light" || saved === "dark") return saved;
   } catch {
     // ignore
   }
-  return "dark";
+  return null;
 }
 
 function connectionBadge(state: ConnectionState, lastSeq: number): {
@@ -122,7 +124,10 @@ function connectionBadge(state: ConnectionState, lastSeq: number): {
 }
 
 export function App() {
-  const [theme, setTheme] = useState<"dark" | "light">(readSavedTheme);
+  // Follows the device's light or dark mode until the member picks one.
+  const deviceTheme = useDeviceTheme();
+  const [themeChoice, setThemeChoice] = useState<"dark" | "light" | null>(readSavedTheme);
+  const theme = themeChoice ?? deviceTheme;
   const [client, setClient] = useState<OpenMirasimClient | null>(null);
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [principal, setPrincipal] = useState<Principal | null>(null);
@@ -224,16 +229,22 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
     try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      if (themeChoice) window.localStorage.setItem(THEME_STORAGE_KEY, themeChoice);
+      else window.localStorage.removeItem(THEME_STORAGE_KEY);
     } catch {
       // ignore
     }
-  }, [theme]);
+  }, [themeChoice]);
 
+  // Switching to the device's own mode goes back to following the device.
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-  }, []);
+    const next = theme === "dark" ? "light" : "dark";
+    setThemeChoice(next === deviceTheme ? null : next);
+  }, [theme, deviceTheme]);
 
   const bootstrapClient = useCallback(
     async (nextClient: OpenMirasimClient, authToPersist: SavedAuth): Promise<boolean> => {
