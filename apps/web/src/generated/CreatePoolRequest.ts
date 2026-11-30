@@ -2,11 +2,12 @@
 import type { PoolId } from "./PoolId";
 import type { PoolStrategy } from "./PoolStrategy";
 import type { RateLimitPlacement } from "./RateLimitPlacement";
+import type { SessionAffinity } from "./SessionAffinity";
 
 /**
  * `POST /pools`.
  */
-export type CreatePoolRequest = { name: string, provider: string, strategy?: PoolStrategy, drain_threshold_pct?: number, sticky_ttl_secs?: number, rate_limit_placement?: RateLimitPlacement, fallback_pool_id?: PoolId, 
+export type CreatePoolRequest = { name: string, provider: string, strategy?: PoolStrategy, drain_threshold_pct?: number, sticky_ttl_secs?: number, rate_limit_placement?: RateLimitPlacement, session_affinity?: SessionAffinity, fallback_pool_id?: PoolId, 
 /**
  * Make it the space's default pool for `provider`. The first pool for a provider
  * becomes the default regardless.

@@ -28,6 +28,8 @@ struct Upstream {
     paths: Arc<StdMutex<Vec<String>>>,
     /// Per-key error bodies (otherwise "answered by <key>").
     bodies: Arc<StdMutex<HashMap<String, String>>>,
+    /// Per-key statuses answered once, before the canned answer.
+    once: Arc<StdMutex<HashMap<String, u16>>>,
 }
 
 impl Upstream {
@@ -49,6 +51,10 @@ impl Upstream {
         self.bodies.lock().unwrap().insert(key.into(), body.into());
     }
 
+    fn fail_once(&self, key: &str, status: u16) {
+        self.once.lock().unwrap().insert(key.into(), status);
+    }
+
     fn take_seen(&self) -> Vec<String> {
         std::mem::take(&mut *self.seen.lock().unwrap())
     }
@@ -68,13 +74,16 @@ async fn upstream() -> (String, Upstream) {
                 .to_owned();
             state.seen.lock().unwrap().push(key.clone());
             state.paths.lock().unwrap().push(req.uri().to_string());
-            let (status, headers) = state
-                .answers
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
-                .unwrap_or((200, Vec::new()));
+            let (status, headers) = match state.once.lock().unwrap().remove(&key) {
+                Some(status) => (status, Vec::new()),
+                None => state
+                    .answers
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or((200, Vec::new())),
+            };
             let mut resp = Response::builder().status(status);
             for (k, v) in headers {
                 resp = resp.header(k, v);
@@ -181,6 +190,7 @@ fn pool_req(name: &str) -> CreatePoolRequest {
         drain_threshold_pct: None,
         sticky_ttl_secs: None,
         rate_limit_placement: None,
+        session_affinity: None,
         fallback_pool_id: None,
         make_default: None,
     }
@@ -237,6 +247,21 @@ impl Fx {
     }
 
     async fn call_with(&self, grant: &SessionGrant) -> (u16, String, HeaderMap) {
+        self.send(grant, "{}").await
+    }
+
+    /// A request that sends the agent's tool result back (the same turn goes on).
+    async fn tool_round(&self, session: &SessionId) -> u16 {
+        let grant = self.proxy.grant_in_space(session, &self.space).unwrap();
+        self.send(
+            &grant,
+            r#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t"}]}]}"#,
+        )
+        .await
+        .0
+    }
+
+    async fn send(&self, grant: &SessionGrant, body: &'static str) -> (u16, String, HeaderMap) {
         let resp = self
             .http
             .post(format!(
@@ -244,7 +269,7 @@ impl Fx {
                 self.proxy.addr()
             ))
             .header("x-api-key", &grant.token)
-            .body("{}")
+            .body(body)
             .send()
             .await
             .unwrap();
@@ -1065,4 +1090,106 @@ async fn to_back_rotates_a_rate_limited_account_behind_the_others() {
     fx.call(&s).await;
     assert_eq!(fx.up.take_seen(), ["key-b"]);
     assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
+}
+
+async fn with_affinity(fx: &Fx, pool: &PoolId, a: om_core::subscription_pool::SessionAffinity) {
+    fx.router
+        .update_pool(
+            pool,
+            UpdatePoolRequest {
+                session_affinity: Some(a),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn auto_affinity_keeps_a_turn_and_gives_a_stand_in_back_at_the_next() {
+    let fx = setup().await;
+    let _pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let s = SessionId::new();
+    fx.up.answer("key-a", 429, &[("retry-after", "1")]);
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
+    fx.up.answer("key-a", 200, &[]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // A is ready again, but the agent's tool rounds stay where the turn began.
+    assert_eq!(fx.tool_round(&s).await, 200);
+    assert_eq!(fx.up.take_seen(), ["key-b"]);
+    // B only stood in: the next turn goes back to A.
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a"]);
+}
+
+#[tokio::test]
+async fn session_affinity_keeps_the_whole_session_and_off_keeps_nothing() {
+    use om_core::subscription_pool::SessionAffinity;
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    with_affinity(&fx, &pool, SessionAffinity::Session).await;
+    let s = SessionId::new();
+    fx.up.answer("key-a", 429, &[("retry-after", "1")]);
+    fx.call(&s).await;
+    fx.up.answer("key-a", 200, &[]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    fx.up.take_seen();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-b"], "the session stays on B");
+
+    with_affinity(&fx, &pool, SessionAffinity::Off).await;
+    fx.up.answer("key-a", 429, &[("retry-after", "1")]);
+    let s2 = SessionId::new();
+    fx.call(&s2).await;
+    fx.up.answer("key-a", 200, &[]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    fx.up.take_seen();
+    assert_eq!(fx.tool_round(&s2).await, 200);
+    assert_eq!(
+        fx.up.take_seen(),
+        ["key-a"],
+        "Off routes even a tool round afresh"
+    );
+}
+
+#[tokio::test]
+async fn strict_affinity_never_moves_a_conversation() {
+    use om_core::subscription_pool::SessionAffinity;
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    with_affinity(&fx, &pool, SessionAffinity::Strict).await;
+    let s = SessionId::new();
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a"]);
+    fx.up.answer("key-a", 429, &[("retry-after", "30")]);
+    // Its account is rate-limited and resting: it is asked anyway, the 429 goes to the
+    // agent, and nothing else is tried.
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (429, "answered by key-a"));
+    let (status, _, _) = fx.call(&s).await;
+    assert_eq!(status, 429);
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-a"]);
+    // A new conversation is routed as usual.
+    let (status, body, _) = fx.call(&SessionId::new()).await;
+    assert_eq!((status, body.as_str()), (200, "answered by key-b"));
+}
+
+#[tokio::test]
+async fn a_kept_conversation_is_asked_again_after_a_blip() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    let s = SessionId::new();
+    fx.call(&s).await;
+    fx.up.take_seen();
+    // One overloaded answer: the kept account is asked once more, not left.
+    fx.up.fail_once("key-a", 503);
+    assert_eq!(fx.tool_round(&s).await, 200);
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-a"]);
+    assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
+    // A rate limit is not a blip: it moves on at once.
+    fx.up.answer("key-a", 429, &[("retry-after", "30")]);
+    assert_eq!(fx.tool_round(&s).await, 200);
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
 }

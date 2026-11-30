@@ -35,8 +35,8 @@ use om_core::subscription_pool::{
     AddPoolAccountRequest, CreatePoolRequest, DEFAULT_DRAIN_THRESHOLD_PCT, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_STICKY_TTL_SECS, PoolAccountKind, PoolAccountState, PoolAccountStatus,
     PoolAccountSummary, PoolFailoverEvent, PoolStrategy, RateLimitPlacement,
-    ReorderPoolAccountsRequest, SubscriptionPool, SubscriptionPoolDetail, UpdatePoolAccountRequest,
-    UpdatePoolRequest, validate_api_key, validate_concurrency,
+    ReorderPoolAccountsRequest, SessionAffinity, SubscriptionPool, SubscriptionPoolDetail,
+    UpdatePoolAccountRequest, UpdatePoolRequest, validate_api_key, validate_concurrency,
 };
 use om_core::{CoreError, CoreResult, now_ms};
 use serde::{Deserialize, Serialize};
@@ -175,13 +175,74 @@ impl PoolRt {
     }
 }
 
+/// Where a conversation was last sent, for [`SessionAffinity`].
+#[derive(Debug, Clone)]
+struct Stick {
+    account: PoolAccountId,
+    /// When it was last answered (or first sent there).
+    at: i64,
+    /// When the entry lapses (`sticky_ttl_secs` after `at`).
+    expires: i64,
+    /// It went there only because an account ahead of it was resting: under `Auto` it
+    /// goes back at the next turn once one of those is ready again (magpie's stand-in).
+    stand_in: bool,
+}
+
+/// Across turns, `Auto` keeps a conversation where it is while the vendor's prompt
+/// cache is likely still warm (Anthropic's and OpenAI's default cache lives 5 minutes).
+pub const AUTO_WARM_MS: i64 = 5 * 60 * 1000;
+
+/// What a request says about its conversation, for [`SessionAffinity`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ask {
+    /// The agent is sending tool results back: the same turn goes on.
+    pub continues_turn: bool,
+}
+
+fn affinity_of(pool: &SubscriptionPool) -> SessionAffinity {
+    // The old sticky strategy is whole-session affinity.
+    match (pool.strategy, pool.session_affinity) {
+        (PoolStrategy::StickyThenDrain, SessionAffinity::Auto) => SessionAffinity::Session,
+        (_, a) => a,
+    }
+}
+
+/// Records where a conversation went, sweeping lapsed entries when the map is full.
+fn stick_to(
+    map: &mut HashMap<(PoolId, SessionId), Stick>,
+    key: (PoolId, SessionId),
+    stick: Stick,
+    now: i64,
+) {
+    if map.len() >= MAX_STICKY && !map.contains_key(&key) {
+        map.retain(|_, s| s.expires > now);
+        if map.len() >= MAX_STICKY {
+            return;
+        }
+    }
+    map.insert(key, stick);
+}
+
+/// Whether a conversation last answered by `stick` stays there for this request.
+fn keeps(affinity: SessionAffinity, stick: &Stick, ask: Ask, now: i64) -> bool {
+    if stick.expires <= now {
+        return false;
+    }
+    match affinity {
+        SessionAffinity::Off => false,
+        SessionAffinity::Turn => ask.continues_turn,
+        SessionAffinity::Auto => ask.continues_turn || now - stick.at < AUTO_WARM_MS,
+        SessionAffinity::Session | SessionAffinity::Strict => true,
+    }
+}
+
 #[derive(Default)]
 struct State {
     pools: HashMap<PoolId, PoolRt>,
     /// Hands out [`AccountRt::requeue`] places.
     requeue_seq: u64,
-    /// `(pool, session) -> (account, expires_at ms)`
-    sticky: HashMap<(PoolId, SessionId), (PoolAccountId, i64)>,
+    /// `(pool, session) -> where the conversation was last answered`
+    sticky: HashMap<(PoolId, SessionId), Stick>,
 }
 
 /// Why no account could be leased.
@@ -259,6 +320,12 @@ pub struct PoolLease {
     pub secret: Arc<AccountSecret>,
     /// Relay base URL; `None` means the provider's own upstream.
     pub base: Option<reqwest::Url>,
+    /// The conversation the request belongs to.
+    pub session: SessionId,
+    /// The conversation was kept on this account by its affinity.
+    pub kept: bool,
+    /// `SessionAffinity::Strict` kept it: no other account may answer.
+    pub strict: bool,
 }
 
 impl fmt::Debug for PoolLease {
@@ -492,6 +559,17 @@ impl PoolRouter {
         session: &SessionId,
         excluded: &HashSet<PoolAccountId>,
     ) -> Result<PoolLease, AcquireError> {
+        self.acquire_for(pool_id, session, Ask::default(), excluded)
+    }
+
+    /// [`PoolRouter::acquire`] with what the request says of its conversation.
+    pub fn acquire_for(
+        self: &Arc<Self>,
+        pool_id: &PoolId,
+        session: &SessionId,
+        ask: Ask,
+        excluded: &HashSet<PoolAccountId>,
+    ) -> Result<PoolLease, AcquireError> {
         let now = now_ms();
         let mut st = self.lock();
         let mut visited = HashSet::new();
@@ -523,13 +601,59 @@ impl PoolRouter {
             };
             let any_healthy = candidates().next().is_some();
             let free = |i: &usize| !rt.accounts[*i].saturated();
-            let sticky_pick = match (rt.pool.strategy, sticky) {
-                (PoolStrategy::StickyThenDrain, Some((acc, exp))) if exp > now => candidates()
+            let affinity = affinity_of(&rt.pool);
+            let kept_on = sticky
+                .filter(|stick| keeps(affinity, stick, ask, now))
+                .filter(|stick| {
+                    // A stand-in gives the conversation back at a new turn.
+                    let back = affinity == SessionAffinity::Auto
+                        && stick.stand_in
+                        && !ask.continues_turn
+                        && rt
+                            .accounts
+                            .iter()
+                            .take_while(|a| a.summary.id != stick.account)
+                            .any(|a| a.healthy() && !a.saturated());
+                    !back
+                })
+                .map(|stick| stick.account);
+            // Strict never moves a conversation: its account is asked whatever its state
+            // (only one switched off, without a key, or already tried is let go).
+            if affinity == SessionAffinity::Strict
+                && let Some(acc) = &kept_on
+                && let Some(i) = rt.accounts.iter().position(|a| {
+                    &a.summary.id == acc
+                        && a.summary.enabled
+                        && a.secret.is_some()
+                        && !excluded.contains(&a.summary.id)
+                })
+            {
+                let a = &mut rt.accounts[i];
+                a.in_flight += 1;
+                a.last_used_at = Some(now);
+                let lease = PoolLease {
+                    router: Arc::clone(self),
+                    space_id: rt.pool.space_id.clone(),
+                    pool_id: pid.clone(),
+                    account_id: a.summary.id.clone(),
+                    kind: a.summary.kind,
+                    secret: a.secret.clone().expect("checked above"),
+                    base: a.base.clone(),
+                    session: session.clone(),
+                    kept: true,
+                    strict: true,
+                };
+                drop(st);
+                self.persist(recovered);
+                return Ok(lease);
+            }
+            let sticky_pick = kept_on.and_then(|acc| {
+                candidates()
                     .map(|(i, _)| i)
                     .filter(free)
-                    .find(|&i| rt.accounts[i].summary.id == acc),
-                _ => None,
-            };
+                    .find(|&i| rt.accounts[i].summary.id == acc)
+            });
+            let kept = sticky_pick.is_some();
             let pick = sticky_pick.or_else(|| match rt.pool.strategy {
                 PoolStrategy::SequentialDrain | PoolStrategy::StickyThenDrain => candidates()
                     .map(|(i, _)| i)
@@ -547,6 +671,10 @@ impl PoolRouter {
                 }
             });
             if let Some(i) = pick {
+                // Picked while an account ahead of it rests: a stand-in.
+                let stood_in = rt.accounts[..i]
+                    .iter()
+                    .any(|a| a.summary.enabled && a.secret.is_some() && !a.healthy());
                 let a = &mut rt.accounts[i];
                 a.in_flight += 1;
                 a.last_used_at = Some(now);
@@ -558,19 +686,31 @@ impl PoolRouter {
                     kind: a.summary.kind,
                     secret: a.secret.clone().expect("healthy accounts have a secret"),
                     base: a.base.clone(),
+                    session: session.clone(),
+                    kept,
+                    strict: false,
                 };
-                let strategy = rt.pool.strategy;
                 let ttl = i64::from(rt.pool.sticky_ttl_secs) * 1000;
-                if strategy == PoolStrategy::StickyThenDrain {
-                    if st.sticky.len() >= MAX_STICKY {
-                        st.sticky.retain(|_, (_, exp)| *exp > now);
-                    }
-                    if st.sticky.len() < MAX_STICKY {
-                        st.sticky.insert(
-                            (pid, session.clone()),
-                            (lease.account_id.clone(), now.saturating_add(ttl)),
-                        );
-                    }
+                if affinity != SessionAffinity::Off {
+                    // A kept conversation keeps the time of its last answer.
+                    let (at, stand_in) = if kept {
+                        st.sticky
+                            .get(&(pid.clone(), session.clone()))
+                            .map_or((now, false), |s| (s.at, s.stand_in))
+                    } else {
+                        (now, stood_in)
+                    };
+                    stick_to(
+                        &mut st.sticky,
+                        (pid, session.clone()),
+                        Stick {
+                            account: lease.account_id.clone(),
+                            at,
+                            expires: at.saturating_add(ttl),
+                            stand_in,
+                        },
+                        now,
+                    );
                 }
                 drop(st);
                 self.persist(recovered);
@@ -639,6 +779,9 @@ impl PoolRouter {
                 kind: a.summary.kind,
                 secret: a.secret.clone().expect("checked above"),
                 base: a.base.clone(),
+                session: session.clone(),
+                kept: false,
+                strict: false,
             };
             drop(st);
             self.persist(recovered);
@@ -660,6 +803,12 @@ impl PoolRouter {
         };
         let threshold = f32::from(rt.pool.drain_threshold_pct);
         let before = rt.active().cloned();
+        let affinity = affinity_of(&rt.pool);
+        let ttl = i64::from(rt.pool.sticky_ttl_secs) * 1000;
+        let answered =
+            matches!(outcome, Outcome::Response { status, .. } if (200..300).contains(&status));
+        let failed =
+            matches!(outcome, Outcome::Failed { failure, .. } if failure != Failure::Refused);
         let Some(a) = rt
             .accounts
             .iter_mut()
@@ -782,6 +931,33 @@ impl PoolRouter {
             until,
             ts: now,
         });
+        // An answer renews the conversation's place; a failure lets it go (Strict keeps it).
+        let key = (lease.pool_id.clone(), lease.session.clone());
+        if answered && affinity != SessionAffinity::Off {
+            let stand_in = st
+                .sticky
+                .get(&key)
+                .is_some_and(|s| s.account == lease.account_id && s.stand_in);
+            stick_to(
+                &mut st.sticky,
+                key,
+                Stick {
+                    account: lease.account_id.clone(),
+                    at: now,
+                    expires: now.saturating_add(ttl),
+                    stand_in,
+                },
+                now,
+            );
+        } else if failed
+            && affinity != SessionAffinity::Strict
+            && st
+                .sticky
+                .get(&key)
+                .is_some_and(|s| s.account == lease.account_id)
+        {
+            st.sticky.remove(&key);
+        }
         drop(guard);
         if let Some(e) = event {
             tracing::info!(
@@ -911,6 +1087,7 @@ impl PoolRouter {
                 .unwrap_or(DEFAULT_DRAIN_THRESHOLD_PCT),
             sticky_ttl_secs: req.sticky_ttl_secs.unwrap_or(DEFAULT_STICKY_TTL_SECS),
             rate_limit_placement: req.rate_limit_placement.unwrap_or_default(),
+            session_affinity: req.session_affinity.unwrap_or_default(),
             fallback_pool_id: req.fallback_pool_id,
             is_default: req.make_default.unwrap_or(false),
             enabled: true,

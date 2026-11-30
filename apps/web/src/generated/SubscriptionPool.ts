@@ -2,6 +2,7 @@
 import type { PoolId } from "./PoolId";
 import type { PoolStrategy } from "./PoolStrategy";
 import type { RateLimitPlacement } from "./RateLimitPlacement";
+import type { SessionAffinity } from "./SessionAffinity";
 import type { SpaceId } from "./SpaceId";
 
 /**
@@ -20,6 +21,10 @@ drain_threshold_pct: number, sticky_ttl_secs: number,
  * Where a rate-limited account goes once its rest is over.
  */
 rate_limit_placement: RateLimitPlacement, 
+/**
+ * Whether a conversation stays on the account that answered it.
+ */
+session_affinity: SessionAffinity, 
 /**
  * Pool (same space and provider) used once every account here is out.
  */

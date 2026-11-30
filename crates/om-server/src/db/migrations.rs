@@ -523,4 +523,9 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ALTER TABLE subscription_pools ADD COLUMN rate_limit_placement TEXT NOT NULL
         DEFAULT 'keep_place' CHECK (rate_limit_placement IN ('keep_place', 'to_back'));
     "#,
+    // v21: whether a conversation stays on the pool account that answered it.
+    r#"
+    ALTER TABLE subscription_pools ADD COLUMN session_affinity TEXT NOT NULL
+        DEFAULT 'auto' CHECK (session_affinity IN ('auto', 'session', 'turn', 'off', 'strict'));
+    "#,
 ];
