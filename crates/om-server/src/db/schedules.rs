@@ -1,7 +1,7 @@
 //! Schedule rows (schema v5, W4-1).
 
 use super::{Db, enum_str, from_json, parse_enum, storage, to_json};
-use om_core::ids::{ScheduleId, SessionId, SpaceId};
+use om_core::ids::{MemberId, ScheduleId, SessionId, SpaceId};
 use om_core::schedule::{MAX_SCHEDULES_PER_SPACE, Schedule, ScheduleRun};
 use om_core::{CoreError, CoreResult};
 use rusqlite::{OptionalExtension, params};
@@ -157,14 +157,29 @@ impl Db {
 
     /// A space's schedules by name.
     pub async fn list_schedules(&self, space_id: &SpaceId) -> CoreResult<Vec<Schedule>> {
+        self.list_visible_schedules(space_id, None).await
+    }
+
+    /// [`Db::list_schedules`] without schedules that target another member's private
+    /// session.
+    pub(crate) async fn list_visible_schedules(
+        &self,
+        space_id: &SpaceId,
+        member: Option<MemberId>,
+    ) -> CoreResult<Vec<Schedule>> {
         let space_id = space_id.clone();
         self.read(move |conn| {
             let mut stmt = conn
                 .prepare(&format!(
-                    "{SCHEDULE_COLUMNS} WHERE space_id = ?1 ORDER BY name"
+                    "{SCHEDULE_COLUMNS} WHERE space_id = ?1 AND NOT EXISTS (
+                      SELECT 1 FROM session_access a WHERE a.session_id = json_extract(schedules.target, '$.session_id')
+                      AND a.private = 1 AND a.owner_id <> ?2) ORDER BY name"
                 ))
                 .map_err(storage)?;
-            stmt.query_map([space_id.as_str()], row_to_schedule)
+            stmt.query_map(
+                params![space_id.as_str(), member.as_ref().map(MemberId::as_str)],
+                row_to_schedule,
+            )
                 .map_err(storage)?
                 .collect::<Result<_, _>>()
                 .map_err(storage)
@@ -335,19 +350,34 @@ impl Db {
         id: &ScheduleId,
         limit: usize,
     ) -> CoreResult<Vec<ScheduleRun>> {
+        self.list_visible_schedule_runs(id, limit, None).await
+    }
+
+    /// [`Db::list_schedule_runs`] without runs in another member's private session.
+    pub(crate) async fn list_visible_schedule_runs(
+        &self,
+        id: &ScheduleId,
+        limit: usize,
+        member: Option<MemberId>,
+    ) -> CoreResult<Vec<ScheduleRun>> {
         let id = id.clone();
         let clamped = i64::try_from(limit).unwrap_or(500).clamp(1, 500);
         self.read(move |conn| {
             let mut stmt = conn
                 .prepare(&format!(
-                    "{RUN_COLUMNS} WHERE schedule_id = ?1 ORDER BY fired_at DESC, id DESC
+                    "{RUN_COLUMNS} WHERE schedule_id = ?1 AND NOT EXISTS (
+                        SELECT 1 FROM session_access a WHERE a.session_id = schedule_runs.session_id
+                        AND a.private = 1 AND a.owner_id <> ?3) ORDER BY fired_at DESC, id DESC
                      LIMIT ?2"
                 ))
                 .map_err(storage)?;
-            stmt.query_map(params![id.as_str(), clamped], row_to_run)
-                .map_err(storage)?
-                .collect::<Result<_, _>>()
-                .map_err(storage)
+            stmt.query_map(
+                params![id.as_str(), clamped, member.as_ref().map(MemberId::as_str)],
+                row_to_run,
+            )
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)
         })
         .await
     }

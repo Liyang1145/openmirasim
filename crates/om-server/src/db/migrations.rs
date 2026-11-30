@@ -324,4 +324,55 @@ pub(super) const MIGRATIONS: &[&str] = &[
     CREATE INDEX model_credit_calls_member_period
         ON model_credit_calls(space_id, member_id, created_at DESC, id DESC);
     "#,
+    // v11: team invitations and join requests. Codes are stored only as hashes.
+    r#"
+    CREATE TABLE team_invites (
+        id                 TEXT PRIMARY KEY,
+        space_id           TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        code_hash          TEXT NOT NULL UNIQUE,
+        role               TEXT NOT NULL CHECK (role IN ('viewer', 'member', 'admin', 'owner')),
+        requires_approval  INTEGER NOT NULL CHECK (requires_approval IN (0, 1)),
+        max_uses           INTEGER NOT NULL CHECK (max_uses BETWEEN 1 AND 30),
+        uses               INTEGER NOT NULL DEFAULT 0 CHECK (uses BETWEEN 0 AND max_uses),
+        created_by         TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        -- Retain the issuing token id even if an expired/revoked device is later pruned.
+        created_with       TEXT NOT NULL,
+        created_at         INTEGER NOT NULL,
+        expires_at         INTEGER NOT NULL,
+        revoked_at         INTEGER
+    ) STRICT;
+    CREATE INDEX team_invites_space ON team_invites(space_id, created_at DESC);
+
+    CREATE TABLE team_join_requests (
+        id                 TEXT PRIMARY KEY,
+        invite_id          TEXT NOT NULL REFERENCES team_invites(id) ON DELETE CASCADE,
+        claim_hash         TEXT NOT NULL UNIQUE,
+        display_name       TEXT NOT NULL,
+        status             TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'claimed')),
+        created_at         INTEGER NOT NULL,
+        decided_by         TEXT REFERENCES members(id),
+        decided_with       TEXT,
+        CHECK ((decided_by IS NULL) = (decided_with IS NULL))
+    ) STRICT;
+    CREATE INDEX team_join_invite ON team_join_requests(invite_id, status);
+    "#,
+    // v12: per-session access policy. A session without a row keeps the space-wide
+    // rules (any member whose role allows the action), as before v12.
+    r#"
+    -- A missing policy retains the behavior of sessions created through the legacy API.
+    CREATE TABLE session_access (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL REFERENCES members(id),
+        private INTEGER NOT NULL CHECK (private IN (0, 1)),
+        shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+        requester_approvals_only INTEGER NOT NULL CHECK (requester_approvals_only IN (0, 1)),
+        CHECK (shared = 0 OR (private = 0 AND requester_approvals_only = 0))
+    ) STRICT;
+    CREATE TABLE session_control_requests (
+        session_id TEXT NOT NULL REFERENCES session_access(session_id) ON DELETE CASCADE,
+        member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        granted INTEGER NOT NULL DEFAULT 0 CHECK (granted IN (0, 1)),
+        PRIMARY KEY (session_id, member_id)
+    ) STRICT, WITHOUT ROWID;
+    "#,
 ];

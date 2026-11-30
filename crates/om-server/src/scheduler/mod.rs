@@ -231,7 +231,18 @@ impl Scheduler {
     async fn schedule_for(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<Schedule> {
         let s = self.db().get_schedule(id).await?;
         match self.db().get_member(by).await {
-            Ok(m) if m.space_id == s.space_id => Ok(s),
+            Ok(m) if m.space_id == s.space_id => {
+                if let ScheduleTarget::Session { session_id, .. } = &s.target {
+                    self.db()
+                        .require_session_control(session_id, by)
+                        .await
+                        .map_err(|err| match err {
+                            CoreError::NotFound(_) => CoreError::NotFound(format!("schedule {id}")),
+                            other => other,
+                        })?;
+                }
+                Ok(s)
+            }
             Ok(_) | Err(CoreError::NotFound(_)) => {
                 Err(CoreError::NotFound(format!("schedule {id}")))
             }
@@ -255,7 +266,10 @@ impl Scheduler {
     }
 
     async fn audit(&self, by: &MemberId, action: &str, s: &Schedule) {
-        let detail = serde_json::json!({"name": s.name, "enabled": s.enabled});
+        let mut detail = serde_json::json!({"name": s.name, "enabled": s.enabled});
+        if let ScheduleTarget::Session { session_id, .. } = &s.target {
+            detail["session_id"] = serde_json::json!(session_id);
+        }
         if let Err(e) = self
             .db()
             .audit(Some(by.clone()), action, s.id.as_str(), detail)
@@ -412,10 +426,7 @@ impl Scheduler {
             ));
         }
         if let ScheduleTarget::Session { session_id, .. } = target {
-            let s = self.db().get_session(session_id).await?;
-            if &s.space_id != space_id {
-                return Err(CoreError::NotFound(format!("session {session_id}")));
-            }
+            self.db().require_session_control(session_id, by).await?;
         }
         Ok(m)
     }
@@ -499,11 +510,13 @@ impl Scheduler {
                 prompt,
                 mode,
             } => {
-                match self.db().get_session(session_id).await {
-                    Ok(sess) if sess.space_id == s.space_id => {}
-                    Ok(_) => {
-                        return failed(CoreError::NotFound(format!("session {session_id}")), None);
-                    }
+                match self
+                    .db()
+                    .can_control_session(session_id, &s.created_by)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => return skipped(SkipReason::CreatorNotAllowed),
                     Err(e) => return failed(e, None),
                 }
                 match self

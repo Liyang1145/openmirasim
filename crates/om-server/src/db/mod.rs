@@ -19,6 +19,8 @@ pub use goals::TurnContext;
 mod migrations;
 mod pools;
 mod schedules;
+pub(crate) mod session_sharing;
+mod team_invites;
 #[cfg(test)]
 mod tests;
 mod usage_dashboard;
@@ -31,6 +33,7 @@ use om_core::approval::{ApprovalDecision, ApprovalRecord, ApprovalStatus};
 use om_core::event::{EventPayload, SessionEvent};
 use om_core::ids::{ApprovalId, MemberId, SessionId, SpaceId};
 use om_core::session::{SessionConfig, SessionStatus, SessionSummary};
+use om_core::session_sharing::ScopedSessionAccess;
 use om_core::{CoreError, CoreResult, now_ms};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -352,6 +355,19 @@ impl Db {
         config: SessionConfig,
         created_by: Option<MemberId>,
     ) -> CoreResult<(SessionSummary, SessionEvent)> {
+        self.create_session_with_access(space_id, config, created_by, None)
+            .await
+    }
+
+    /// [`Db::create_session`] that also records the session's access policy in the same
+    /// transaction. Sessions without a policy keep the space-wide rules.
+    pub(crate) async fn create_session_with_access(
+        &self,
+        space_id: SpaceId,
+        config: SessionConfig,
+        created_by: Option<MemberId>,
+        access: Option<ScopedSessionAccess>,
+    ) -> CoreResult<(SessionSummary, SessionEvent)> {
         self.write(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
             let id = SessionId::new();
@@ -368,6 +384,9 @@ impl Db {
                 ],
             )
             .map_err(storage)?;
+            if let Some(settings) = access {
+                session_sharing::insert_policy(&tx, &id, &space_id, created_by.as_ref(), settings)?;
+            }
             let mut events = append_in_tx(
                 &tx,
                 &id,
@@ -548,6 +567,13 @@ impl Db {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(storage)?;
+            let stored = load_approval(&tx, &approval_id)?;
+            session_sharing::require_scoped_actor_in(
+                &tx,
+                &stored.record.session_id,
+                resolved_by.as_ref(),
+                om_core::auth::Action::ResolveApproval,
+            )?;
             let outcome = resolve_in_tx(&tx, &approval_id, decision, resolved_by, None)?;
             tx.commit().map_err(storage)?;
             Ok(outcome)

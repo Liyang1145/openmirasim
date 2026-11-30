@@ -82,6 +82,8 @@ pub(crate) struct ActorSpec {
     pub harness: Arc<dyn Harness>,
     pub sandbox: Arc<dyn Sandbox>,
     pub policy: ApprovalPolicy,
+    /// The session has an access policy, so every acting member is checked against it.
+    pub scoped: bool,
 }
 
 struct Actor {
@@ -96,6 +98,7 @@ struct Actor {
     session: Option<Box<dyn HarnessSession>>,
     config: SessionConfig,
     policy: ApprovalPolicy,
+    scoped: bool,
     /// Remembered "always" answers, by [`approval::rule_key`].
     remembered: HashMap<String, Remembered>,
     /// Kind and paths of tool calls seen this session, to classify permission
@@ -186,6 +189,7 @@ impl Actor {
         prompt: Prompt,
         from_queue: Option<QueuedPromptId>,
     ) -> CoreResult<TurnId> {
+        self.check_controller(member.as_ref()).await?;
         let session = self
             .session
             .as_ref()
@@ -236,6 +240,7 @@ impl Actor {
         mode: SubmitMode,
         front: bool,
     ) -> CoreResult<(QueuedPromptId, u32)> {
+        self.check_controller(member.as_ref()).await?;
         if self.queue.len() >= MAX_QUEUED_PROMPTS {
             return Err(CoreError::LimitExceeded(format!(
                 "a session queues at most {MAX_QUEUED_PROMPTS} prompts"
@@ -369,6 +374,7 @@ impl Actor {
         prompt: Prompt,
     ) -> CoreResult<SubmitOutcome> {
         let turn_id = self.turn.clone().expect("steer requires a running turn");
+        self.check_controller(member.as_ref()).await?;
         // A native steer would bill the steering member's prompt to the turn's payer,
         // so another member's steer goes through cancel-and-rerun instead.
         if self.capabilities.steer
@@ -713,6 +719,13 @@ impl Actor {
         }
     }
 
+    async fn check_controller(&self, member: Option<&MemberId>) -> CoreResult<()> {
+        if self.scoped {
+            self.db.require_scoped_actor(&self.id, member).await?;
+        }
+        Ok(())
+    }
+
     fn clear_credit_turn(&self) {
         if let Some(credit_turn) = &self.credit_turn {
             credit_turn.clear();
@@ -904,6 +917,7 @@ pub(crate) async fn run(
         session: None,
         config: spec.config.clone(),
         policy: spec.policy.clone(),
+        scoped: spec.scoped,
         remembered: HashMap::new(),
         tool_calls: HashMap::new(),
         deadlines: HashMap::new(),

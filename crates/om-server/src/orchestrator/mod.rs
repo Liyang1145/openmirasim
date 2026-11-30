@@ -33,6 +33,7 @@ use om_core::ids::{ApprovalId, MemberId, QueuedPromptId, SessionId, SpaceId, Tur
 use om_core::queue::{QueuedPrompt, SubmitMode, SubmitOutcome};
 use om_core::sandbox::{DirectSandbox, Sandbox, SandboxMode};
 use om_core::session::{SessionConfig, SessionStatus, SessionSummary};
+use om_core::session_sharing::ScopedSessionAccess;
 use om_core::{CoreError, CoreResult};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -400,8 +401,43 @@ impl Orchestrator {
     pub async fn create_session(
         &self,
         space_id: SpaceId,
+        config: SessionConfig,
+        created_by: Option<MemberId>,
+    ) -> CoreResult<SessionSummary> {
+        self.create_session_with_access(space_id, config, created_by, None)
+            .await
+    }
+
+    /// Creates the session, owner policy and first event in one transaction, before
+    /// publishing anything or starting a harness.
+    pub async fn create_scoped_session(
+        &self,
+        space_id: SpaceId,
+        config: SessionConfig,
+        owner: MemberId,
+        settings: ScopedSessionAccess,
+    ) -> CoreResult<SessionSummary> {
+        self.create_session_with_access(space_id, config, Some(owner), Some(settings))
+            .await
+    }
+
+    fn policy_for(&self, access: Option<ScopedSessionAccess>) -> ApprovalPolicy {
+        if access.is_some_and(|a| a.requester_approvals_only) {
+            ApprovalPolicy {
+                timeout: self.approval_policy.timeout,
+                ..ApprovalPolicy::ask_always()
+            }
+        } else {
+            self.approval_policy.clone()
+        }
+    }
+
+    async fn create_session_with_access(
+        &self,
+        space_id: SpaceId,
         mut config: SessionConfig,
         created_by: Option<MemberId>,
+        access: Option<ScopedSessionAccess>,
     ) -> CoreResult<SessionSummary> {
         let harness = self.harness_for(&config.harness_id)?;
         self.sandbox_for(config.sandbox)?;
@@ -426,7 +462,7 @@ impl Orchestrator {
         };
         let created = self
             .db
-            .create_session(space_id, config.clone(), created_by.clone())
+            .create_session_with_access(space_id, config.clone(), created_by.clone(), access)
             .await;
         let (summary, event) = match created {
             Ok(v) => v,
@@ -495,7 +531,8 @@ impl Orchestrator {
                 resume_native_session_id: None,
                 harness,
                 sandbox,
-                policy: self.approval_policy.clone(),
+                policy: self.policy_for(access),
+                scoped: access.is_some(),
             },
             reservation,
             grant,
@@ -520,6 +557,11 @@ impl Orchestrator {
         let summary = self.db.get_session(id).await?;
         summary.status.transition(SessionStatus::Starting)?;
         let harness = self.harness_for(&summary.config.harness_id)?;
+        let access = self
+            .db
+            .scoped_policy(id)
+            .await?
+            .map(|(_, settings)| settings);
         let (sandbox, grant) = self
             .session_sandbox(&summary.id, &summary.space_id, &summary.config)
             .await?;
@@ -546,7 +588,8 @@ impl Orchestrator {
                 resume_native_session_id: resume,
                 harness,
                 sandbox,
-                policy: self.approval_policy.clone(),
+                policy: self.policy_for(access),
+                scoped: access.is_some(),
             },
             reservation,
             grant,

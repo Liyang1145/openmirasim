@@ -413,7 +413,8 @@ impl Db {
                     "SELECT id, member_id, session_id, turn_id, provider, model, reserved, charged,
                         state, usage, created_at, settled_at
                  FROM model_credit_calls WHERE space_id = ?1 AND {predicate}
-                 AND ?4 IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM session_access a WHERE a.session_id = model_credit_calls.session_id
+                                 AND a.private = 1 AND a.owner_id <> ?4)
                  ORDER BY id DESC LIMIT ?3",
                 ))
                 .map_err(storage)?;
