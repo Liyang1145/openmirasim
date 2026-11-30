@@ -43,6 +43,9 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          # The default list still names the retired "tools" package.
+          packages: platform-tools
 
       - name: Install Android platform and NDK
         run: |
