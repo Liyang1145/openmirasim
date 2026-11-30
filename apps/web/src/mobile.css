@@ -1,0 +1,227 @@
+/*
+ * Phone layout (Android app and narrow browsers): a floating pill navigation, the
+ * session as a chat thread of rounded bubbles and cards over a soft gradient, and a
+ * floating composer at the bottom.
+ */
+.mobile-nav {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .workbench {
+    --mobile-nav-h: 64px;
+    background: linear-gradient(180deg, #dfe8f3 0%, #cfdbea 55%, #c3cfdf 100%);
+    padding-top: calc(var(--mobile-nav-h) + env(safe-area-inset-top, 0px));
+  }
+
+  [data-theme="dark"] .workbench,
+  :root:not([data-theme="light"]) .workbench {
+    background: linear-gradient(180deg, #151a22 0%, #10141b 60%, #0c0f14 100%);
+  }
+
+  .mobile-nav {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    position: fixed;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    left: 12px;
+    right: 12px;
+    z-index: 25;
+    pointer-events: none;
+  }
+
+  .mobile-nav > * {
+    pointer-events: auto;
+  }
+
+  .mobile-nav-round,
+  .mobile-nav-tabs,
+  .mobile-nav-avatar {
+    background: rgba(255, 255, 255, 0.62);
+    backdrop-filter: blur(18px) saturate(1.4);
+    -webkit-backdrop-filter: blur(18px) saturate(1.4);
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    box-shadow: 0 6px 22px rgba(30, 45, 70, 0.12);
+  }
+
+  [data-theme="dark"] .mobile-nav-round,
+  [data-theme="dark"] .mobile-nav-tabs,
+  :root:not([data-theme="light"]) .mobile-nav-round,
+  :root:not([data-theme="light"]) .mobile-nav-tabs {
+    background: rgba(32, 38, 48, 0.72);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .mobile-nav-round {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .mobile-nav-tabs {
+    flex: 1;
+    display: flex;
+    border-radius: 999px;
+    padding: 4px;
+    min-width: 0;
+  }
+
+  .mobile-nav-tab {
+    flex: 1;
+    height: 38px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+
+  .mobile-nav-tab.active {
+    background: #1f2023;
+    color: #ffffff;
+  }
+
+  .mobile-nav-avatar {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #2f6f2a;
+    border-color: transparent;
+    color: #ffffff;
+    font-size: 19px;
+    font-weight: 600;
+  }
+
+  /* The floating nav replaces the sidebar toggle and the session's header chrome. */
+  .stage {
+    background: transparent;
+  }
+
+  .stage-header {
+    background: transparent;
+    border-bottom: 0;
+    height: auto;
+    min-height: 44px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding: 4px 14px;
+  }
+
+  .stage-header .mobile-only[aria-label="打开会话列表"] {
+    display: none;
+  }
+
+  .stage-header .view-switch-btn span,
+  .stage-header .stage-cwd,
+  #toggle-inspector-btn,
+  #simulate-drop-btn {
+    display: none;
+  }
+
+  .stage-title {
+    font-size: 15px;
+  }
+
+  /* Chat thread */
+  .stream-scroll {
+    padding: 8px 14px 120px;
+  }
+
+  .stream-inner {
+    gap: 14px;
+  }
+
+  .turn-user {
+    max-width: 82%;
+    background: rgba(255, 255, 255, 0.55);
+    border: 0;
+    border-radius: 24px;
+    padding: 12px 18px;
+  }
+
+  .turn-user-meta {
+    display: none;
+  }
+
+  .turn-user-text {
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .turn-assistant {
+    align-self: flex-start;
+    max-width: 92%;
+    background: var(--bg-surface);
+    border-radius: 26px;
+    padding: 16px 18px;
+    box-shadow: 0 4px 18px rgba(30, 45, 70, 0.08);
+    font-size: 16px;
+  }
+
+  .tool-card,
+  .approval-card,
+  .plan-card {
+    border-radius: 18px;
+  }
+
+  .approval-actions .btn {
+    min-height: 40px;
+    border-radius: 999px;
+    flex: 1;
+  }
+
+  /* Floating composer */
+  .composer-wrap {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    padding: 0;
+    background: transparent;
+    border: 0;
+    z-index: 20;
+  }
+
+  .composer-box {
+    border-radius: 28px;
+    padding: 8px 10px 8px 18px;
+    background: rgba(255, 255, 255, 0.78);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.8);
+    box-shadow: 0 8px 26px rgba(30, 45, 70, 0.14);
+  }
+
+  [data-theme="dark"] .composer-box,
+  :root:not([data-theme="light"]) .composer-box {
+    background: rgba(28, 33, 42, 0.86);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .composer-textarea {
+    font-size: 16px;
+    min-height: 26px;
+  }
+
+  .composer-hint {
+    display: none;
+  }
+
+  .btn,
+  .icon-btn {
+    min-height: 36px;
+  }
+
+  /* Team workspace sits under the nav as well. */
+  .team-workspace {
+    background: transparent;
+  }
+}

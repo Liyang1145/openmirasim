@@ -19,6 +19,7 @@ import { Composer } from "./components/Composer";
 import { ConnectView } from "./components/ConnectView";
 import { EventInspector } from "./components/EventInspector";
 import { HubConsole } from "./components/HubConsole";
+import { MobileNav, type MobileTab } from "./components/MobileNav";
 import { NewSessionModal } from "./components/NewSessionModal";
 import { SessionStream } from "./components/SessionStream";
 import { SessionBranches, type BranchTarget } from "./components/SessionBranches";
@@ -774,8 +775,26 @@ export function App() {
   const activeStatus = projection?.status ?? selectedSession?.status ?? "idle";
   const badge = connectionBadge(connectionState, activeSeq);
 
+  const mobileTab: MobileTab = !workspaceEntry ? "chat" : workspaceEntry === "attention" ? "home" : "projects";
+  const teamTabs = Boolean(client.team && principal);
+  const selectMobileTab = (tab: MobileTab) => {
+    if (tab === "chat") setWorkspaceEntry(null);
+    else if (teamTabs) enterWorkspace(tab === "home" ? "attention" : "room");
+  };
+
   return (
     <div className="workbench">
+      <MobileNav
+        active={mobileTab}
+        displayName={principal?.display_name ?? null}
+        teamTabs={teamTabs}
+        onSelect={selectMobileTab}
+        onMenu={() => {
+          setWorkspaceEntry(null);
+          setMobileSidebarOpen(true);
+        }}
+        onAvatar={() => setTeamConsoleOpen(true)}
+      />
       {workspaceEntry && client.team && principal ? <TeamWorkspace
         api={client.team} client={client} principal={principal} harnesses={harnesses}
         workspaces={workspaces} sessions={sessions} revision={teamRevision} reconnecting={teamReconnecting}

@@ -159,3 +159,31 @@ test("split panes keep independent messages, controls and layout across a refres
   await expect(page.locator("#active-session-title")).toHaveText(titles[0]);
   await expect(page.getByRole("tab", { name: "对话流" })).toHaveAttribute("aria-selected", "true");
 });
+
+test("phones get the floating navigation, a chat thread and a floating composer", async ({ page }) => {
+  await page.goto("/");
+  await page.locator("#enter-demo-btn").click();
+  await expect(page.locator("#active-session-title")).toContainText("Phase 0 架构核对");
+  // Desktop keeps its sidebar layout.
+  await expect(page.locator(".mobile-nav")).toBeHidden();
+
+  await page.setViewportSize({ width: 412, height: 860 });
+  const nav = page.locator(".mobile-nav");
+  await expect(nav).toBeVisible();
+  await expect(page.locator("#mobile-tab-chat")).toHaveAttribute("aria-selected", "true");
+  const composer = page.locator(".composer-wrap");
+  await expect(composer).toHaveCSS("position", "fixed");
+  // The composer floats at the bottom and the nav at the top, inside the screen.
+  const navBox = await nav.boundingBox();
+  const composerBox = await composer.boundingBox();
+  expect(navBox && navBox.y).toBeLessThan(40);
+  expect(composerBox && composerBox.y + composerBox.height).toBeLessThanOrEqual(860);
+  if (await page.locator(".turn-user").count()) {
+    await expect(page.locator(".turn-user").first()).toHaveCSS("border-radius", "24px");
+  }
+
+  // The menu opens the session list.
+  await nav.getByRole("button", { name: "打开会话列表" }).click();
+  await expect(page.locator(".sidebar.open")).toBeVisible();
+  await page.screenshot({ path: "test-results/mobile-chat.png" });
+});
