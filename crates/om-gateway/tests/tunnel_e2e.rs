@@ -24,12 +24,35 @@ async fn target() -> SocketAddr {
 }
 
 async fn gateway() -> (Gateway, SocketAddr) {
+    gateway_with(GatewayConfig::default()).await
+}
+
+async fn gateway_with(config: GatewayConfig) -> (Gateway, SocketAddr) {
     let gw = Gateway::new(GatewayConfig {
         host_secret_digests: vec![om_tunnel::secret_digest(SECRET)],
-        ..GatewayConfig::default()
+        ..config
     });
-    let addr = serve(gw.router()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = gw
+        .router()
+        .into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (gw, addr)
+}
+
+/// A registered server behind `gw`, and its key.
+async fn hosted(gw: &Gateway, gw_addr: SocketAddr) -> HostKey {
+    let target = target().await;
+    let key = HostKey::generate().unwrap();
+    tokio::spawn(om_tunnel::serve_host(HostConfig {
+        gateway: format!("ws://{gw_addr}"),
+        secret: SECRET.into(),
+        key: key.clone(),
+        target,
+    }));
+    assert!(wait_registered(gw, &key.host_id()).await);
+    key
 }
 
 async fn wait_registered(gw: &Gateway, host: &str) -> bool {
@@ -107,6 +130,7 @@ async fn a_code_with_the_wrong_key_never_reaches_the_server() {
         host: key.host_id(),
         key: *impostor.public(),
         invite: None,
+        ticket: None,
     };
     let Err(err) = om_tunnel::dial(&code).await else {
         panic!("handshake must fail");
@@ -139,4 +163,51 @@ async fn unknown_hosts_and_wrong_secrets_are_refused() {
     // A client asking for a server that is not there is refused at once.
     let code = ConnectCode::decode(&key.connect_code(&gateway_url)).unwrap();
     assert!(om_tunnel::dial(&code).await.is_err());
+}
+
+#[tokio::test]
+async fn a_gateway_with_tickets_turns_away_clients_without_one() {
+    let (gw, gw_addr) = gateway_with(GatewayConfig {
+        client_ticket_digests: vec![om_tunnel::secret_digest("team-ticket")],
+        ..GatewayConfig::default()
+    })
+    .await;
+    let key = hosted(&gw, gw_addr).await;
+    let url = format!("ws://{gw_addr}");
+    let bare = ConnectCode::decode(&key.connect_code(&url)).unwrap();
+    assert!(om_tunnel::dial(&bare).await.is_err());
+    let wrong = ConnectCode::decode(&key.connect_code_with_ticket(&url, Some("guess"))).unwrap();
+    assert!(om_tunnel::dial(&wrong).await.is_err());
+    let good =
+        ConnectCode::decode(&key.connect_code_with_ticket(&url, Some("team-ticket"))).unwrap();
+    let port = client_port(good).await;
+    assert!(
+        get_hello(port)
+            .await
+            .unwrap()
+            .ends_with("hello through the tunnel")
+    );
+}
+
+#[tokio::test]
+async fn one_address_cannot_open_streams_without_limit() {
+    let (gw, gw_addr) = gateway_with(GatewayConfig {
+        client_streams_per_minute: 3,
+        client_streams_per_ip: 2,
+        ..GatewayConfig::default()
+    })
+    .await;
+    let key = hosted(&gw, gw_addr).await;
+    let code = ConnectCode::decode(&key.connect_code(&format!("ws://{gw_addr}"))).unwrap();
+    // Two held open at once is the most; a third waits for one to close.
+    let a = om_tunnel::dial(&code).await.unwrap();
+    let b = om_tunnel::dial(&code).await.unwrap();
+    assert!(om_tunnel::dial(&code).await.is_err(), "concurrency cap");
+    drop((a, b));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The bucket held three; two were spent above and one on the refused try is not.
+    let c = om_tunnel::dial(&code).await.unwrap();
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(om_tunnel::dial(&code).await.is_err(), "rate limit");
 }

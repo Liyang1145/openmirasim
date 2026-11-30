@@ -36,6 +36,12 @@ gw.example.com {
 | `OM_GATEWAY_BIND` | 监听地址，默认 `127.0.0.1:4950` |
 | `OM_GATEWAY_HOST_SECRETS` | 允许注册的密钥摘要，逗号分隔（`om-gateway digest <secret>` 可算出） |
 | `OM_GATEWAY_MAX_STREAMS` | 每个服务端同时允许的连接数，默认 256 |
+| `OM_GATEWAY_CLIENT_TICKETS` | 客户端票据摘要，逗号分隔。设置后客户端必须带票据，没有票据的扫描请求在网关就被拒绝 |
+| `OM_GATEWAY_CLIENT_RATE` | 每个地址每分钟可新建的连接数，默认 120，超出返回 429 |
+| `OM_GATEWAY_CLIENT_CONCURRENT` | 每个地址同时允许的连接数，默认 64 |
+| `OM_GATEWAY_TRUST_FORWARDED_FOR` | 放在反向代理后面时设为 `1`，限流按 `X-Forwarded-For` 最右侧的地址计算 |
+
+客户端票据用 `om-gateway new-secret` 生成，网关配置它的摘要，服务端用 `OM_GATEWAY_CLIENT_TICKET` 填原文。票据会放进连接码，客户端连接时自动带上。
 
 ## 2. 让服务端连上网关
 
@@ -64,4 +70,6 @@ om-server
 - 注册密钥只能用来注册服务端，不能访问服务端的任何数据。
 - 持有注册密钥的人可以冒用别人的 host-id 去注册，但他没有对应的 `host.key`，客户端握手会失败，所以只能干扰连接，读不到数据。
 - 不知道连接码里的公钥，就无法完成握手，任何请求都到不了服务端。
+- 启用客户端票据后，只知道 host-id 的扫描者在网关就会被拒绝，连握手都到不了服务端。
+- 按地址限流，防止单个来源大量开连接，拖垮网关或服务端。
 - 隧道到达服务端时走的是回环地址，所以服务端的 Host/Origin 检查（`local_guard`）照常生效。
