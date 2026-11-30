@@ -1,7 +1,8 @@
-//! OpenMirasim Tauri v2 Desktop Thin Shell (Phase 3).
+//! OpenMirasim Tauri v2 shell (desktop and Android).
 //!
-//! Provides system tray residency, native OS notifications, OS Keychain token storage,
-//! and multi-server profile switching around the shared `apps/web` workbench.
+//! Provides native notifications, token storage (OS keychain on desktops, app-private
+//! storage on phones), multi-server profiles and gateway tunnels around the shared
+//! `apps/web` workbench. Desktops also get the system tray and the local server.
 
 pub mod local_server;
 pub mod profiles;
@@ -15,11 +16,16 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(desktop)]
+use tauri::WindowEvent;
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+#[cfg(desktop)]
 const TRAY_ID: &str = "openmirasim-tray";
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 512;
@@ -132,6 +138,9 @@ async fn delete_profile_token(profile_id: String) -> Result<(), String> {
 /// Owner token goes straight into the keychain under the `local` profile.
 #[tauri::command]
 async fn start_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
+    if cfg!(mobile) {
+        return Err("本机服务端只在桌面端提供；手机请用连接码经网关连接".into());
+    }
     let root = app
         .path()
         .app_data_dir()
@@ -243,6 +252,10 @@ fn send_native_notification(app: AppHandle, title: String, body: String) -> Resu
 
 #[tauri::command]
 fn update_tray_badge(app: AppHandle, pending_approvals: u32) -> Result<(), String> {
+    // Phones have no tray; the count shows in the app itself.
+    #[cfg(mobile)]
+    let _ = (app, pending_approvals);
+    #[cfg(desktop)]
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let tooltip = if pending_approvals > 0 {
             format!("OpenMirasim Workbench — {pending_approvals} 项待审批")
@@ -254,12 +267,52 @@ fn update_tray_badge(app: AppHandle, pending_approvals: u32) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(desktop)]
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+#[cfg(desktop)]
+fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let show_i = MenuItem::with_id(app, "show", "打开工作台", true, None::<&str>)?;
+    let hide_i = MenuItem::with_id(app, "hide", "隐藏到系统托盘", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "退出 OpenMirasim", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_i, &hide_i, &quit_i])?;
+
+    let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("OpenMirasim Workbench")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "hide" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    let _ = tray.build(app)?;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -269,47 +322,19 @@ pub fn run() {
         .manage(Tunnels::default())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let show_i = MenuItem::with_id(app, "show", "打开工作台", true, None::<&str>)?;
-            let hide_i = MenuItem::with_id(app, "hide", "隐藏到系统托盘", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出 OpenMirasim", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &hide_i, &quit_i])?;
-
-            let mut tray = TrayIconBuilder::with_id(TRAY_ID)
-                .tooltip("OpenMirasim Workbench")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_main_window(app),
-                    "hide" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.hide();
-                        }
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                });
-
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
+            if let Ok(dir) = app.path().app_data_dir() {
+                profiles::init_secret_store(&dir);
             }
-            let _ = tray.build(app)?;
+            #[cfg(desktop)]
+            build_tray(app)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|_window, _event| {
             // Keep app resident in system tray on close request so approval notifications keep arriving.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            #[cfg(desktop)]
+            if let WindowEvent::CloseRequested { api, .. } = _event {
                 api.prevent_close();
-                let _ = window.hide();
+                let _ = _window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![

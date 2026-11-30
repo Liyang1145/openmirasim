@@ -1,0 +1,82 @@
+name: Android
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "crates/om-tunnel/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "apps/**"
+      - "crates/om-tunnel/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: Android APK (debug, arm64)
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "27.2.12479018"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          # The default list still names the retired "tools" package.
+          packages: platform-tools
+
+      - name: Install Android platform and NDK
+        run: |
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}"
+          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/tauri/src-tauri
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate the Android project
+        working-directory: apps/tauri
+        run: pnpm dlx @tauri-apps/cli@^2 android init --ci
+
+      - name: Cleartext only to loopback
+        working-directory: apps/tauri
+        run: python3 scripts/android-network-config.py src-tauri/gen/android/app/src/main
+
+      - name: Build APK
+        working-directory: apps/tauri
+        run: pnpm dlx @tauri-apps/cli@^2 android build --apk --debug --target aarch64 --ci
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openmirasim-android-debug-apk
+          path: apps/tauri/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

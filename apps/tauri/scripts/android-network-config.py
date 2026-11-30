@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""After `tauri android init`: allow cleartext HTTP to loopback only.
+
+The app reaches servers over HTTPS, or through the gateway tunnel's local port on
+127.0.0.1 (end-to-end encrypted inside). Nothing else may go out in cleartext.
+"""
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "src-tauri/gen/android/app/src/main")
+xml_dir = root / "res" / "xml"
+xml_dir.mkdir(parents=True, exist_ok=True)
+(xml_dir / "network_security_config.xml").write_text(
+    """<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">tauri.localhost</domain>
+    </domain-config>
+</network-security-config>
+"""
+)
+manifest = root / "AndroidManifest.xml"
+text = manifest.read_text()
+if "android:networkSecurityConfig" not in text:
+    text, n = re.subn(
+        r"<application\b",
+        '<application android:networkSecurityConfig="@xml/network_security_config"',
+        text,
+        count=1,
+    )
+    if n != 1:
+        sys.exit("no <application> element in AndroidManifest.xml")
+manifest.write_text(text)
+print(f"network security config written under {root}")
