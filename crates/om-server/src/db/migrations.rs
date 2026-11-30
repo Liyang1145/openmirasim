@@ -518,4 +518,9 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/schedule_execution.sql"),
     include_str!("migrations/attention.sql"),
     include_str!("migrations/session_branches.sql"),
+    // v20: where a rate-limited pool account goes once its rest is over.
+    r#"
+    ALTER TABLE subscription_pools ADD COLUMN rate_limit_placement TEXT NOT NULL
+        DEFAULT 'keep_place' CHECK (rate_limit_placement IN ('keep_place', 'to_back'));
+    "#,
 ];

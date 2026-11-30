@@ -27,6 +27,7 @@
 
 mod credit_meter;
 pub mod crypto;
+pub mod failover;
 pub use credit_meter::CreditRates;
 pub(crate) use credit_meter::CreditTurn;
 pub mod pool;
@@ -1033,7 +1034,40 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
             return error(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
-    stream_back(resp, guard, charge).await
+    stream_back(credit_meter::UpstreamReply::from(resp), guard, charge).await
+}
+
+/// Reads up to `limit` bytes of an error reply to classify it, and puts them back in
+/// front of the rest so the client still gets the whole body.
+async fn peek_body(reply: &mut credit_meter::UpstreamReply, limit: usize) -> bytes::Bytes {
+    use futures::StreamExt;
+    let mut body = std::mem::replace(&mut reply.body, futures::stream::empty().boxed());
+    let mut buf = bytes::BytesMut::new();
+    let mut failed = None;
+    let read = async {
+        while buf.len() < limit {
+            match body.next().await {
+                Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                Some(Err(e)) => {
+                    failed = Some(e);
+                    break;
+                }
+                None => break,
+            }
+        }
+    };
+    // An error body that trickles is read for at most a few seconds.
+    let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
+    let head = buf.freeze();
+    let mut front: Vec<Result<bytes::Bytes, reqwest::Error>> = Vec::new();
+    if !head.is_empty() {
+        front.push(Ok(head.clone()));
+    }
+    if let Some(e) = failed {
+        front.push(Err(e));
+    }
+    reply.body = futures::stream::iter(front).chain(body).boxed();
+    head
 }
 
 /// A reserved credit call riding on one proxied request.
@@ -1057,12 +1091,11 @@ async fn settle_rejected(charge: Option<Charge>) {
 /// A metered response settles its credit call from the usage it carries; any other
 /// status settles as rejected or unverified before the body is streamed.
 async fn stream_back<H: Send + Sync + 'static>(
-    resp: reqwest::Response,
+    reply: credit_meter::UpstreamReply,
     held: H,
     charge: Option<Charge>,
 ) -> Response {
     use futures::StreamExt;
-    let reply = credit_meter::UpstreamReply::from(resp);
     let mut out = Response::builder().status(reply.status);
     let hop = connection_named(&reply.headers);
     for (name, value) in &reply.headers {
@@ -1150,7 +1183,7 @@ async fn forward_pooled(
     use pool::{AcquireError, Outcome};
     let max_attempts = router_attempts(router);
     let mut excluded: std::collections::HashSet<PoolAccountId> = Default::default();
-    let mut last: Option<(reqwest::Response, pool::PoolLease)> = None;
+    let mut last: Option<(credit_meter::UpstreamReply, pool::PoolLease)> = None;
     // A transport error may hit after the model already ran, so such a request is
     // never released as rejected.
     let mut maybe_ran = false;
@@ -1158,8 +1191,8 @@ async fn forward_pooled(
         let lease = match router.acquire(pool_id, &grant.session_id, &excluded) {
             Ok(l) => l,
             Err(e) => {
-                if let Some((resp, lease)) = last {
-                    return stream_back(resp, (guard, lease), charge).await;
+                if let Some((reply, lease)) = last {
+                    return stream_back(reply, (guard, lease), charge).await;
                 }
                 if !maybe_ran {
                     // No account was ever reached: nothing ran on a model.
@@ -1193,11 +1226,11 @@ async fn forward_pooled(
             return error(StatusCode::BAD_REQUEST, "path not allowed");
         };
         let Some(key) = key_header(t.provider.config.kind, &lease.secret.api_key) else {
-            router.report(&lease, Outcome::Rejected { status: 0 });
+            router.report(&lease, Outcome::unusable_key());
             continue;
         };
         let Some(client) = proxy.egress_client(lease.secret.egress_proxy_url.as_deref()) else {
-            router.report(&lease, Outcome::Transport);
+            router.report(&lease, Outcome::transport());
             continue;
         };
         let mut headers = t.headers.clone();
@@ -1219,23 +1252,47 @@ async fn forward_pooled(
                     error = %e.without_url(),
                     "pooled upstream request failed"
                 );
-                router.report(&lease, Outcome::Transport);
+                router.report(&lease, Outcome::transport());
                 maybe_ran = true;
                 continue;
             }
         };
-        let outcome = Outcome::from_status(resp.status().as_u16(), resp.headers());
+        let status = resp.status().as_u16();
+        let mut reply = credit_meter::UpstreamReply::from(resp);
+        let html = (200..300).contains(&status)
+            && reply
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"));
+        // Error bodies are small and say why (out of credit, a quota, when it resets);
+        // they are read before anything reaches the client, so a failover stays unseen.
+        let body = if status >= 400 || html {
+            peek_body(&mut reply, failover::ERROR_BODY_LIMIT).await
+        } else {
+            bytes::Bytes::new()
+        };
+        let outcome = Outcome::classify(status, &reply.headers, &body);
         let retry = outcome.retry_elsewhere();
+        if retry {
+            tracing::info!(
+                session = %grant.session_id,
+                provider = %t.provider_id,
+                account = %lease.account_id,
+                status,
+                "pooled upstream failed; trying the next account"
+            );
+        }
         router.report(&lease, outcome);
         if !retry {
-            return stream_back(resp, (guard, lease), charge).await;
+            return stream_back(reply, (guard, lease), charge).await;
         }
         grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
         // Keep the latest failure to pass through if no account is left.
-        last = Some((resp, lease));
+        last = Some((reply, lease));
     }
     match last {
-        Some((resp, lease)) => stream_back(resp, (guard, lease), charge).await,
+        Some((reply, lease)) => stream_back(reply, (guard, lease), charge).await,
         None => {
             // Only transport failures: a model may have run, so the hold stays unverified.
             drop(charge);

@@ -26,6 +26,8 @@ struct Upstream {
     /// Keys in the order they were used.
     seen: Arc<StdMutex<Vec<String>>>,
     paths: Arc<StdMutex<Vec<String>>>,
+    /// Per-key error bodies (otherwise "answered by <key>").
+    bodies: Arc<StdMutex<HashMap<String, String>>>,
 }
 
 impl Upstream {
@@ -40,6 +42,11 @@ impl Upstream {
                     .collect(),
             ),
         );
+    }
+
+    fn answer_with(&self, key: &str, status: u16, headers: &[(&str, &str)], body: &str) {
+        self.answer(key, status, headers);
+        self.bodies.lock().unwrap().insert(key.into(), body.into());
     }
 
     fn take_seen(&self) -> Vec<String> {
@@ -72,7 +79,15 @@ async fn upstream() -> (String, Upstream) {
             for (k, v) in headers {
                 resp = resp.header(k, v);
             }
-            resp.body(Body::from(format!("answered by {key}"))).unwrap()
+            let body = state
+                .bodies
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .filter(|_| status != 200)
+                .unwrap_or_else(|| format!("answered by {key}"));
+            resp.body(Body::from(body)).unwrap()
         }
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -165,6 +180,7 @@ fn pool_req(name: &str) -> CreatePoolRequest {
         strategy: None,
         drain_threshold_pct: None,
         sticky_ttl_secs: None,
+        rate_limit_placement: None,
         fallback_pool_id: None,
         make_default: None,
     }
@@ -259,7 +275,7 @@ async fn rate_limited_account_fails_over_and_comes_back() {
         PoolAccountState::Exhausted { .. }
     ));
     let ev = events.recv().await.unwrap();
-    assert_eq!(ev.reason, "upstream_429");
+    assert_eq!(ev.reason, "rate_limited");
     assert_eq!(ev.to_account_id, Some(fx.account_id(&pool, "key-b")));
 
     // A stays out while cooling down.
@@ -925,4 +941,128 @@ async fn metered_requests_reserve_once_across_pool_failover() {
     let calls = db.list_credit_calls(principal, 10).await.unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].state, CreditCallState::Rejected);
+}
+
+fn rest_reason(state: &PoolAccountState) -> Option<(String, i64)> {
+    match state {
+        PoolAccountState::Exhausted { until, reason } => Some((reason.clone(), *until)),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn failures_are_told_apart_and_rest_for_their_own_length() {
+    let fx = setup_with(PoolRouterConfig {
+        max_attempts: 6,
+        ..PoolRouterConfig::default()
+    })
+    .await;
+    let pool = fx
+        .pool("team", &["key-a", "key-b", "key-c", "key-d", "key-e"])
+        .await;
+    let s = SessionId::new();
+    let now = om_core::now_ms();
+    // A server error, a spent balance, a written reset, a request refused for its
+    // content: each moves the request on before the agent sees anything.
+    fx.up.answer_with("key-a", 502, &[], "bad gateway");
+    fx.up.answer_with(
+        "key-b",
+        402,
+        &[],
+        r#"{"error":{"message":"Insufficient balance"}}"#,
+    );
+    fx.up.answer_with(
+        "key-c",
+        429,
+        &[],
+        r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}"#,
+    );
+    fx.up
+        .answer_with("key-d", 451, &[], "unavailable for legal reasons");
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (200, "answered by key-e"));
+    assert_eq!(
+        fx.up.take_seen(),
+        ["key-a", "key-b", "key-c", "key-d", "key-e"]
+    );
+
+    let (why, until) = rest_reason(&fx.state_of(&pool, "key-a")).unwrap();
+    assert!(why.starts_with("upstream_error"), "{why}");
+    assert!((until - now - 60_000).abs() < 5_000, "{}", until - now);
+    let (why, until) = rest_reason(&fx.state_of(&pool, "key-b")).unwrap();
+    assert!(why.starts_with("out_of_credit"), "{why}");
+    assert!((until - now - 30 * 60_000).abs() < 5_000);
+    let (why, until) = rest_reason(&fx.state_of(&pool, "key-c")).unwrap();
+    assert!(why.starts_with("quota_exhausted"), "{why}");
+    assert!((until - now - 7_200_000).abs() < 5_000);
+    // A refusal of the request rests nobody.
+    assert_eq!(fx.state_of(&pool, "key-d"), PoolAccountState::Ready);
+}
+
+#[tokio::test]
+async fn a_request_error_goes_back_to_the_agent_unchanged() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    fx.up.answer_with(
+        "key-a",
+        400,
+        &[],
+        r#"{"error":{"message":"bad tool schema"}}"#,
+    );
+    let (status, body, _) = fx.call(&SessionId::new()).await;
+    assert_eq!(status, 400);
+    assert!(body.contains("bad tool schema"), "{body}");
+    assert_eq!(fx.up.take_seen(), ["key-a"]);
+    assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
+}
+
+#[tokio::test]
+async fn a_lone_guessed_rest_is_probed_instead_of_answering_429() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a"]).await;
+    let s = SessionId::new();
+    fx.up.answer_with("key-a", 500, &[], "internal error");
+    let (status, _, _) = fx.call(&s).await;
+    assert_eq!(status, 500);
+    assert!(rest_reason(&fx.state_of(&pool, "key-a")).is_some());
+    // Back up: the next request probes it rather than waiting out a guessed minute.
+    fx.up.answer("key-a", 200, &[]);
+    let (status, body, _) = fx.call(&s).await;
+    assert_eq!((status, body.as_str()), (200, "answered by key-a"));
+    assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
+
+    // A rest the upstream named is kept.
+    fx.up.answer("key-a", 429, &[("retry-after", "120")]);
+    fx.call(&s).await;
+    fx.up.answer("key-a", 200, &[]);
+    let (status, _, _) = fx.call(&s).await;
+    assert_eq!(status, 429);
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-a", "key-a"]);
+}
+
+#[tokio::test]
+async fn to_back_rotates_a_rate_limited_account_behind_the_others() {
+    let fx = setup().await;
+    let pool = fx.pool("team", &["key-a", "key-b"]).await;
+    fx.router
+        .update_pool(
+            &pool,
+            UpdatePoolRequest {
+                rate_limit_placement: Some(om_core::subscription_pool::RateLimitPlacement::ToBack),
+                ..Default::default()
+            },
+            fx.auth(),
+        )
+        .await
+        .unwrap();
+    let s = SessionId::new();
+    fx.up.answer("key-a", 429, &[("retry-after", "1")]);
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
+    fx.up.answer("key-a", 200, &[]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // A is ready again, but it waits behind B instead of taking the next request.
+    fx.call(&s).await;
+    assert_eq!(fx.up.take_seen(), ["key-b"]);
+    assert_eq!(fx.state_of(&pool, "key-a"), PoolAccountState::Ready);
 }
