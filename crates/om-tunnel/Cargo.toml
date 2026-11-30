@@ -1,0 +1,22 @@
+[package]
+name = "om-tunnel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "End-to-end encrypted tunnel between OpenMirasim clients and servers through a private gateway"
+
+[dependencies]
+base64 = "0.22"
+futures.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snow = "0.9"
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

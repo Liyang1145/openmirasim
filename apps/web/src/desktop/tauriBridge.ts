@@ -28,7 +28,28 @@ export function isTauriDesktop(): boolean {
   return getTauriInternals() !== null;
 }
 
+/** Prefix of a gateway connection code (`om_tunnel::CODE_PREFIX`). */
+export const CONNECT_CODE_PREFIX = "omc1.";
+
+export function isConnectCode(raw: string): boolean {
+  return raw.trim().startsWith(CONNECT_CODE_PREFIX);
+}
+
+/**
+ * Opens (or reuses) the desktop shell's local tunnel to the server a gateway connection
+ * code names and returns its local URL. Browsers cannot run the tunnel's inner
+ * encryption; use the desktop app or `om tunnel` there.
+ */
+export async function openGateway(code: string): Promise<string> {
+  const tauri = getTauriInternals();
+  if (!tauri) {
+    throw new Error("连接码需要在桌面端使用；浏览器可先在本机运行 `om tunnel <连接码>` 再填写它给出的地址");
+  }
+  return await tauri.invoke<string>("open_gateway", { code: code.trim() });
+}
+
 export function normalizeServerUrl(raw: string): string {
+  if (isConnectCode(raw)) return raw.trim();
   const trimmed = raw.trim().replace(/\/+$/, "");
   let parsed: URL;
   try {

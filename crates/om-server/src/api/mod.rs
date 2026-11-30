@@ -215,6 +215,7 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
             get(list_member_tokens).post(issue_member_token),
         )
         .route("/tokens/{id}", delete(revoke_token))
+        .route("/connect-code", get(get_connect_code))
         .merge(team_invites::authenticated())
         .merge(team::routes())
         .merge(agent_shares::authenticated())
@@ -469,6 +470,34 @@ struct HealthResponse {
     /// Version of the client-facing API; a client that needs a newer one asks for an
     /// upgrade instead of failing on missing routes.
     api: u32,
+}
+
+/// The code clients use to reach this server through its gateway, once it has one.
+static CONNECT_CODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Publishes this server's gateway connection code (see `om_tunnel`); set once at startup.
+pub fn set_connect_code(code: String) {
+    let _ = CONNECT_CODE.set(code);
+}
+
+#[derive(Serialize)]
+struct ConnectCodeResponse {
+    /// `omc1.…`; not a secret (it grants nothing without a device token), but only members
+    /// are shown it.
+    code: String,
+}
+
+async fn get_connect_code(
+    State(gw): State<GatewayState>,
+    Extension(principal): Extension<Principal>,
+) -> ApiResult<Json<ConnectCodeResponse>> {
+    gw.auth.require(&principal, Action::ViewSessions)?;
+    let code = CONNECT_CODE.get().cloned().ok_or_else(|| {
+        HttpApiError::from(CoreError::NotFound(
+            "this server is not connected to a gateway (set OM_GATEWAY_URL)".into(),
+        ))
+    })?;
+    Ok(Json(ConnectCodeResponse { code }))
 }
 
 /// Bumped when the client-facing API changes in a way clients must know about.

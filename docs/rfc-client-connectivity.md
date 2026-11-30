@@ -135,8 +135,11 @@ QUIC 和 WebTransport：很多网络会封 UDP，以后可以作为可选通道�
 1. **本机 sidecar**（本 PR）：
    - 服务端：免令牌引导、Host/Origin 校验、`OM_READY`、API 版本；
    - 桌面端：`local_server.rs` 托管子进程，令牌存入钥匙串，连接页新增「使用本机服务端」，打包脚本 `scripts/bundle-om-server.sh` 与 `tauri.bundled.conf.json`。
-2. **连接码与证书或公钥固定**：局域网直连也能受益。
-3. **`om-gateway` 新 crate**：中继转发，`om host attach --gateway` 注册，端到端加密。
+2. **连接码与公钥固定**，以及 3. **`om-gateway`**（已实现，见 [gateway.md](./gateway.md)）。实现时对设计做了这些调整：
+   - **不用 yamux**：参照 frp 的 work connection，网关在控制连接上通知服务端，服务端为每个客户端流单独拨一条数据 WebSocket。这样没有队头阻塞，也不需要多路复用层。
+   - **里层统一用 Noise `NK`**（`Noise_NK_25519_ChaChaPoly_BLAKE2s`，`snow`），不用 rustls 自签证书：客户端从连接码拿到服务端静态公钥，host-id 是公钥 SHA-256 的前 10 字节。
+   - **服务端注册**：设置 `OM_GATEWAY_URL` 和 `OM_GATEWAY_SECRET` 即可，不需要单独的 `om host attach` 子命令；客户端命令行用 `om tunnel <连接码>`。
+   - **桌面端**在本机开隧道端口，Web 界面不需要改动。
 4. **手机端**（Tauri mobile）：复用同一套配置和配对流程。
 
 ## 分工

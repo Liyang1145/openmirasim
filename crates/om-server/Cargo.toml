@@ -21,6 +21,7 @@ doc = false
 
 [dependencies]
 om-core.workspace = true
+om-tunnel.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64 = "0.22"

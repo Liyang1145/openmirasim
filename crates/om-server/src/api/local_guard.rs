@@ -5,8 +5,9 @@
 //! resolving to `127.0.0.1`) talks to the server as a same-origin client, and a
 //! cross-site page can still poke unauthenticated routes. So:
 //!
-//! - **Host**: on a loopback bind only `localhost`, `127.0.0.1` and `[::1]` (any port), plus
-//!   `OM_ALLOWED_HOSTS`, are answered; elsewhere `OM_ALLOWED_HOSTS`, when set, is the list.
+//! - **Host**: `localhost`, `127.0.0.1` and `[::1]` (any port) are always answered (this
+//!   machine, and the gateway tunnel, which arrives on loopback). On a loopback bind only
+//!   those and `OM_ALLOWED_HOSTS` are; elsewhere `OM_ALLOWED_HOSTS`, when set, is the list.
 //!   Anything else gets `421 Misdirected Request`.
 //! - **Origin**: a request that carries one must come from the server's own origin, the
 //!   configured CORS origin, or the desktop shell (`tauri://localhost`,
@@ -63,13 +64,14 @@ impl HostPolicy {
 
     fn host_ok(&self, host: &str) -> bool {
         let name = host_name(host);
-        if self.inner.hosts.iter().any(|h| h == &name) {
+        // Loopback names are always answered: clients on this machine, and the gateway
+        // tunnel, which reaches the server on its loopback listener.
+        if matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+            || self.inner.hosts.iter().any(|h| h == &name)
+        {
             return true;
         }
-        if self.inner.loopback_only {
-            return matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
-        }
-        self.inner.hosts.is_empty()
+        !self.inner.loopback_only && self.inner.hosts.is_empty()
     }
 
     fn origin_ok(&self, origin: &str, host: &str) -> bool {

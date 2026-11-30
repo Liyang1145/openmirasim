@@ -19,6 +19,8 @@
 //! - `OM_ALLOWED_HOSTS`: comma-separated host names answered besides loopback ones (on a loopback bind) or instead of any (otherwise); other `Host` headers get `421`
 //! - `OM_BOOTSTRAP_TOKEN_FILE`: write the first Owner's device token to this file (created `0600`, never overwritten) instead of printing it; for a desktop shell that starts the server itself
 //! - `OM_ANNOUNCE_READY`: `1`/`true` to print one `OM_READY {json}` line on stdout once listening (`addr` is the bound address, so `OM_BIND` may use port 0)
+//! - `OM_GATEWAY_URL`: `wss://` (or `ws://`) base URL of a private `om-gateway` to register with; clients then reach this server with its connection code (logged at startup, `GET /api/v1/connect-code`) without any open port
+//! - `OM_GATEWAY_SECRET` / `OM_GATEWAY_SECRET_FILE`: the gateway registration secret
 //! - `OM_CORS_ORIGIN`: optional allowed CORS origin (e.g. `http://127.0.0.1:5173`)
 //! - `OM_SPACE_NAME`: default space name (default `default`)
 //! - `OM_EXTERNAL_AGENTS_FILE`: host-controlled JSON list of ACP programs shared with the default space
@@ -458,6 +460,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    if let Some(gateway) = env_non_empty("OM_GATEWAY_URL") {
+        let secret = match env_non_empty("OM_GATEWAY_SECRET_FILE") {
+            Some(path) => std::fs::read_to_string(path)?.trim().to_owned(),
+            None => env_non_empty("OM_GATEWAY_SECRET")
+                .ok_or("OM_GATEWAY_URL needs OM_GATEWAY_SECRET or OM_GATEWAY_SECRET_FILE")?,
+        };
+        if !(gateway.starts_with("wss://") || gateway.starts_with("ws://")) {
+            return Err("OM_GATEWAY_URL must start with wss:// (or ws:// for testing)".into());
+        }
+        let key = om_tunnel::HostKey::load_or_create(&data_dir.join("host.key"))?;
+        let code = key.connect_code(&gateway);
+        tracing::info!(host = %key.host_id(), gateway = %gateway, "connection code: {code}");
+        om_server::api::set_connect_code(code);
+        // The tunnel arrives on loopback, whatever address the server listens on.
+        let target = if local_addr.ip().is_unspecified() || local_addr.ip().is_loopback() {
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_addr.port())
+        } else {
+            local_addr
+        };
+        tokio::spawn(om_tunnel::serve_host(om_tunnel::HostConfig {
+            gateway,
+            secret,
+            key,
+            target,
+        }));
+    }
     if env_flag("OM_ANNOUNCE_READY") {
         // One machine-readable line for a desktop shell supervising this process.
         println!(
