@@ -16,6 +16,9 @@
 //! - `OM_GUI_BRIDGE_TOKEN`: optional Bearer token for authenticating to `om-gui-bridge`
 //! - `OM_VAPID_PUBLIC_KEY`: optional VAPID public key advertised to PWA clients for Web Push
 //! - `OM_STATIC_DIR`: optional compiled Web frontend directory (auto-detects `apps/web/dist` when present)
+//! - `OM_ALLOWED_HOSTS`: comma-separated host names answered besides loopback ones (on a loopback bind) or instead of any (otherwise); other `Host` headers get `421`
+//! - `OM_BOOTSTRAP_TOKEN_FILE`: write the first Owner's device token to this file (created `0600`, never overwritten) instead of printing it; for a desktop shell that starts the server itself
+//! - `OM_ANNOUNCE_READY`: `1`/`true` to print one `OM_READY {json}` line on stdout once listening (`addr` is the bound address, so `OM_BIND` may use port 0)
 //! - `OM_CORS_ORIGIN`: optional allowed CORS origin (e.g. `http://127.0.0.1:5173`)
 //! - `OM_SPACE_NAME`: default space name (default `default`)
 //! - `OM_EXTERNAL_AGENTS_FILE`: host-controlled JSON list of ACP programs shared with the default space
@@ -24,6 +27,7 @@
 use om_core::proxy::ProviderKind;
 use om_core::sandbox::{CommandSpec, ResourceLimits};
 use om_server::acp::AcpHarness;
+use om_server::api::local_guard::{self, HostPolicy};
 use om_server::api::{ApiConfig, ApiExtensions, AppState, build_router_with_extensions};
 use om_server::auth::Auth;
 use om_server::db::Db;
@@ -38,7 +42,7 @@ use om_server::sandbox::{BwrapConfig, BwrapSandbox, CgroupMode};
 use om_server::scheduler::{Dispatcher, GoalRunner, Scheduler};
 use om_server::workspace::{WorkspaceConfig, WorkspaceManager};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -58,6 +62,21 @@ fn env_opt_bool(key: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// Writes a secret to a new file only its owner can read; never replaces an existing one.
+fn write_secret_file(path: &Path, secret: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(secret.as_bytes())?;
+    f.sync_all()
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -238,10 +257,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .bootstrap_owner(&default_space_id, &owner_name, "bootstrap-owner")
         .await?
     {
-        eprintln!(
-            "Bootstrapped initial Owner `{}` ({}). One-time device token (save now, never printed again):\n  {}",
-            owner.display_name, owner.id, issued.secret
-        );
+        match env_non_empty("OM_BOOTSTRAP_TOKEN_FILE") {
+            Some(path) => {
+                write_secret_file(Path::new(&path), &issued.secret)?;
+                eprintln!(
+                    "Bootstrapped initial Owner `{}` ({}); its device token was written to {path}",
+                    owner.display_name, owner.id
+                );
+            }
+            None => eprintln!(
+                "Bootstrapped initial Owner `{}` ({}). One-time device token (save now, never printed again):\n  {}",
+                owner.display_name, owner.id, issued.secret
+            ),
+        }
     }
 
     // Static OM_TOKEN is optional: when omitted, pure RBAC device tokens (`omt_...`) are used.
@@ -417,9 +445,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hub_store_path: Some(data_dir.join("hub-registry.json")),
     };
 
-    let app = build_router_with_extensions(state, extensions);
+    let allowed_hosts: Vec<String> = env_non_empty("OM_ALLOWED_HOSTS")
+        .map(|v| v.split(',').map(|h| h.trim().to_owned()).collect())
+        .unwrap_or_default();
+    let host_policy = HostPolicy::for_bind(
+        bind_addr,
+        &allowed_hosts,
+        env_non_empty("OM_CORS_ORIGIN").as_deref(),
+    );
+    let app = build_router_with_extensions(state, extensions).layer(
+        axum::middleware::from_fn_with_state(host_policy, local_guard::guard),
+    );
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    if env_flag("OM_ANNOUNCE_READY") {
+        // One machine-readable line for a desktop shell supervising this process.
+        println!(
+            "OM_READY {}",
+            serde_json::json!({
+                "addr": local_addr.to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "api": om_server::api::API_VERSION,
+            })
+        );
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
     tracing::info!(
         addr = %local_addr,
         db = %db_path.display(),

@@ -1,0 +1,226 @@
+//! Host and Origin checks in front of every route.
+//!
+//! A server on `127.0.0.1` is reachable by any web page the user opens: the page cannot
+//! read a bearer token it does not have, but a DNS-rebinding page (`evil.example`
+//! resolving to `127.0.0.1`) talks to the server as a same-origin client, and a
+//! cross-site page can still poke unauthenticated routes. So:
+//!
+//! - **Host**: on a loopback bind only `localhost`, `127.0.0.1` and `[::1]` (any port), plus
+//!   `OM_ALLOWED_HOSTS`, are answered; elsewhere `OM_ALLOWED_HOSTS`, when set, is the list.
+//!   Anything else gets `421 Misdirected Request`.
+//! - **Origin**: a request that carries one must come from the server's own origin, the
+//!   configured CORS origin, or the desktop shell (`tauri://localhost`,
+//!   `http(s)://tauri.localhost`); anything else gets `403`. Clients that send no Origin
+//!   (CLI, the desktop shell's Rust side, curl) are not affected.
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+/// Origins of the Tauri desktop shell on its platforms.
+const DESKTOP_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+
+/// What the guard lets through.
+#[derive(Debug, Clone)]
+pub struct HostPolicy {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    loopback_only: bool,
+    hosts: Vec<String>,
+    origins: Vec<String>,
+}
+
+impl HostPolicy {
+    /// The policy for a server bound to `bind`. `extra_hosts` are host names (no port)
+    /// answered besides loopback ones; `cors_origin` is the configured CORS origin.
+    pub fn for_bind(bind: SocketAddr, extra_hosts: &[String], cors_origin: Option<&str>) -> Self {
+        let mut origins: Vec<String> = DESKTOP_ORIGINS.iter().map(|s| s.to_string()).collect();
+        if let Some(o) = cors_origin {
+            origins.push(o.trim().trim_end_matches('/').to_ascii_lowercase());
+        }
+        Self {
+            inner: Arc::new(Inner {
+                loopback_only: bind.ip().is_loopback(),
+                hosts: extra_hosts
+                    .iter()
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+                origins,
+            }),
+        }
+    }
+
+    fn host_ok(&self, host: &str) -> bool {
+        let name = host_name(host);
+        if self.inner.hosts.iter().any(|h| h == &name) {
+            return true;
+        }
+        if self.inner.loopback_only {
+            return matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
+        }
+        self.inner.hosts.is_empty()
+    }
+
+    fn origin_ok(&self, origin: &str, host: &str) -> bool {
+        let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+        if self.inner.origins.contains(&origin) {
+            return true;
+        }
+        // Same origin: the page was served by this server.
+        let Ok(url) = reqwest::Url::parse(&origin) else {
+            return false;
+        };
+        let Ok(own) = reqwest::Url::parse(&format!("{}://{}", url.scheme(), host.trim())) else {
+            return false;
+        };
+        url.host_str() == own.host_str()
+            && url.port_or_known_default() == own.port_or_known_default()
+    }
+
+    /// Checks one request's headers; `Err` is the status and message to answer with.
+    pub fn check(&self, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+        let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+            return Err((StatusCode::BAD_REQUEST, "missing Host header"));
+        };
+        if !self.host_ok(host) {
+            return Err((
+                StatusCode::MISDIRECTED_REQUEST,
+                "this server does not answer for that host name",
+            ));
+        }
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            let ok = origin.to_str().is_ok_and(|o| self.origin_ok(o, host));
+            if !ok {
+                return Err((StatusCode::FORBIDDEN, "cross-origin request refused"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The host name of a `Host` header value, lowercased, without its port.
+fn host_name(host: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        // [::1]:4939
+        return match host.find(']') {
+            Some(i) => host[..=i].to_string(),
+            None => host,
+        };
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => {
+            name.to_string()
+        }
+        _ => host,
+    }
+}
+
+/// Axum middleware applying a [`HostPolicy`].
+pub async fn guard(State(policy): State<HostPolicy>, req: Request, next: Next) -> Response {
+    match policy.check(req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err((status, message)) => (status, message).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(host: &str, origin: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, host.parse().unwrap());
+        if let Some(o) = origin {
+            h.insert(header::ORIGIN, o.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn loopback_answers_only_loopback_names() {
+        let p = HostPolicy::for_bind("127.0.0.1:4939".parse().unwrap(), &[], None);
+        for ok in [
+            "127.0.0.1:4939",
+            "localhost:4939",
+            "LOCALHOST",
+            "[::1]:4939",
+        ] {
+            assert!(p.check(&headers(ok, None)).is_ok(), "{ok}");
+        }
+        // DNS rebinding: a page on evil.example resolving to 127.0.0.1.
+        assert_eq!(
+            p.check(&headers("evil.example:4939", None)).unwrap_err().0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        assert_eq!(
+            p.check(&HeaderMap::new()).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        let p = HostPolicy::for_bind(
+            "127.0.0.1:4939".parse().unwrap(),
+            &["om.internal".into()],
+            None,
+        );
+        assert!(p.check(&headers("om.internal:4939", None)).is_ok());
+    }
+
+    #[test]
+    fn other_binds_answer_any_host_unless_listed() {
+        let p = HostPolicy::for_bind("0.0.0.0:4939".parse().unwrap(), &[], None);
+        assert!(p.check(&headers("192.168.1.20:4939", None)).is_ok());
+        let p = HostPolicy::for_bind(
+            "0.0.0.0:4939".parse().unwrap(),
+            &["om.example.com".into()],
+            None,
+        );
+        assert!(p.check(&headers("om.example.com", None)).is_ok());
+        assert!(p.check(&headers("192.168.1.20:4939", None)).is_err());
+    }
+
+    #[test]
+    fn origins_must_be_this_server_the_desktop_shell_or_the_cors_origin() {
+        let p = HostPolicy::for_bind(
+            "127.0.0.1:4939".parse().unwrap(),
+            &[],
+            Some("http://127.0.0.1:5173"),
+        );
+        let ok = [
+            "http://127.0.0.1:4939",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "http://127.0.0.1:5173",
+        ];
+        for o in ok {
+            assert!(p.check(&headers("127.0.0.1:4939", Some(o))).is_ok(), "{o}");
+        }
+        for bad in ["https://evil.example", "null", "http://127.0.0.1:9999"] {
+            assert_eq!(
+                p.check(&headers("127.0.0.1:4939", Some(bad)))
+                    .unwrap_err()
+                    .0,
+                StatusCode::FORBIDDEN,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_names_drop_their_port() {
+        assert_eq!(host_name("LocalHost:80"), "localhost");
+        assert_eq!(host_name("[::1]:4939"), "[::1]");
+        assert_eq!(host_name("::1"), "::1");
+        assert_eq!(host_name("om.example.com"), "om.example.com");
+    }
+}

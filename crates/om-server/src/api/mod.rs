@@ -10,6 +10,7 @@ pub mod auth;
 mod credits;
 pub mod hub;
 mod issues;
+pub mod local_guard;
 pub mod pty_ws;
 pub mod push;
 mod session_branches;
@@ -465,12 +466,19 @@ async fn require_session_control(
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    /// Version of the client-facing API; a client that needs a newer one asks for an
+    /// upgrade instead of failing on missing routes.
+    api: u32,
 }
+
+/// Bumped when the client-facing API changes in a way clients must know about.
+pub const API_VERSION: u32 = 1;
 
 async fn healthz() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
+        api: API_VERSION,
     })
 }
 
