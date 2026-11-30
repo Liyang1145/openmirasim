@@ -3,9 +3,16 @@
 //! Holds every space's pools in memory with their decrypted secrets, picks the account
 //! for each proxied request, and moves accounts between states as the upstream answers:
 //!
-//! - `429` / `529` / `402`: `Exhausted` until the upstream's reset time (`retry-after`,
-//!   `anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`) or a default cooldown.
-//! - `401` / `403`: `AuthFailed` until an admin resets it or replaces the key.
+//! - a failure (out of credit, out of quota, rate limited, overloaded, an upstream or
+//!   transport error, a restricted account) is classified by its status and words
+//!   ([`super::failover`], after magpie) and rests the account `Exhausted` for as long as
+//!   that kind needs: until the reset the upstream names (`retry-after`,
+//!   `anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`, `resets_at`, "resets in 3h"),
+//!   else a per-kind guess that climbs while the failure keeps coming back.
+//! - `401` / `403` with no restriction words: `AuthFailed` until an admin resets it or
+//!   replaces the key.
+//! - a refusal of the request rather than the account (`451`, an unsupported region):
+//!   the next account is asked and nobody rests.
 //! - success with usage headers at or above the pool's drain threshold: `Draining`
 //!   until the reported reset (or a default drain cooldown).
 //! - success past the account's local 5-hour request cap: `Exhausted` until the window
@@ -18,6 +25,7 @@
 //! audit entry, in one transaction) and the in-memory view never disagree.
 
 use super::crypto::CredentialCipher;
+use super::failover::{self, Failure, Strikes};
 use crate::db::{
     AccountChange, Authorize, Db, PoolSnapshot, StoredAccountState, StoredPoolAccount,
 };
@@ -26,9 +34,9 @@ use om_core::ids::{PoolAccountId, PoolId, SessionId, SpaceId};
 use om_core::subscription_pool::{
     AddPoolAccountRequest, CreatePoolRequest, DEFAULT_DRAIN_THRESHOLD_PCT, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_STICKY_TTL_SECS, PoolAccountKind, PoolAccountState, PoolAccountStatus,
-    PoolAccountSummary, PoolFailoverEvent, PoolStrategy, ReorderPoolAccountsRequest,
-    SubscriptionPool, SubscriptionPoolDetail, UpdatePoolAccountRequest, UpdatePoolRequest,
-    validate_api_key, validate_concurrency,
+    PoolAccountSummary, PoolFailoverEvent, PoolStrategy, RateLimitPlacement,
+    ReorderPoolAccountsRequest, SubscriptionPool, SubscriptionPoolDetail, UpdatePoolAccountRequest,
+    UpdatePoolRequest, validate_api_key, validate_concurrency,
 };
 use om_core::{CoreError, CoreResult, now_ms};
 use serde::{Deserialize, Serialize};
@@ -109,6 +117,14 @@ struct AccountRt {
     in_flight: u32,
     last_used_at: Option<i64>,
     unsaved: u32,
+    /// Failures in a row, per backoff ladder; an answer clears them.
+    strikes: Strikes,
+    /// Why it rests and whether the upstream named the time (a guessed rest of a
+    /// transient kind may be probed early when nothing else can answer).
+    rest: Option<(Failure, bool)>,
+    /// Places a rate-limited account behind the others (`RateLimitPlacement::ToBack`);
+    /// 0 keeps its own place.
+    requeue: u64,
 }
 
 impl AccountRt {
@@ -118,6 +134,7 @@ impl AccountRt {
             Some(until) if until <= now => {
                 self.state = PoolAccountState::Ready;
                 self.window_used_pct = None;
+                self.rest = None;
                 true
             }
             _ => false,
@@ -161,6 +178,8 @@ impl PoolRt {
 #[derive(Default)]
 struct State {
     pools: HashMap<PoolId, PoolRt>,
+    /// Hands out [`AccountRt::requeue`] places.
+    requeue_seq: u64,
     /// `(pool, session) -> (account, expires_at ms)`
     sticky: HashMap<(PoolId, SessionId), (PoolAccountId, i64)>,
 }
@@ -177,29 +196,56 @@ pub enum AcquireError {
 /// How an upstream answered a leased request.
 #[derive(Debug)]
 pub enum Outcome<'a> {
-    /// Any response that is not a rate limit or a key rejection.
+    /// The upstream's answer: a success, or an error about the request itself that
+    /// another account would give too.
     Response { status: u16, headers: &'a HeaderMap },
-    /// `429`, `529` or `402`.
-    RateLimited { status: u16, headers: &'a HeaderMap },
-    /// `401` or `403`.
-    Rejected { status: u16 },
-    /// The request never got an answer (connect error, timeout).
-    Transport,
+    /// A failure another account may not have ([`failover::classify`]).
+    Failed {
+        failure: Failure,
+        status: u16,
+        headers: Option<&'a HeaderMap>,
+        /// The start of the error body, for a reset time written in it.
+        body: &'a [u8],
+    },
 }
 
 impl<'a> Outcome<'a> {
-    /// Classifies an upstream status.
-    pub fn from_status(status: u16, headers: &'a HeaderMap) -> Self {
-        match status {
-            429 | 529 | 402 => Self::RateLimited { status, headers },
-            401 | 403 => Self::Rejected { status },
-            _ => Self::Response { status, headers },
+    /// Classifies an upstream answer from its status, headers and (error) body.
+    pub fn classify(status: u16, headers: &'a HeaderMap, body: &'a [u8]) -> Self {
+        match failover::classify(status, headers, body) {
+            Some(failure) => Self::Failed {
+                failure,
+                status,
+                headers: Some(headers),
+                body,
+            },
+            None => Self::Response { status, headers },
+        }
+    }
+
+    /// No answer at all (connect error, timeout).
+    pub fn transport() -> Self {
+        Self::Failed {
+            failure: Failure::Transport,
+            status: 0,
+            headers: None,
+            body: &[],
+        }
+    }
+
+    /// The key could not even be sent (not a valid header value).
+    pub fn unusable_key() -> Self {
+        Self::Failed {
+            failure: Failure::Auth,
+            status: 0,
+            headers: None,
+            body: &[],
         }
     }
 
     /// Whether another account should be tried.
     pub fn retry_elsewhere(&self) -> bool {
-        !matches!(self, Self::Response { .. })
+        matches!(self, Self::Failed { .. })
     }
 }
 
@@ -350,6 +396,9 @@ impl PoolRouter {
                         in_flight: old.as_ref().map_or(0, |o| o.in_flight),
                         last_used_at: None,
                         unsaved: 0,
+                        strikes: old.as_ref().map(|o| o.strikes).unwrap_or_default(),
+                        rest: None,
+                        requeue: old.as_ref().map_or(0, |o| o.requeue),
                         summary: stored.summary,
                         ciphertext: stored.secret_ciphertext,
                     };
@@ -482,9 +531,10 @@ impl PoolRouter {
                 _ => None,
             };
             let pick = sticky_pick.or_else(|| match rt.pool.strategy {
-                PoolStrategy::SequentialDrain | PoolStrategy::StickyThenDrain => {
-                    candidates().map(|(i, _)| i).find(free)
-                }
+                PoolStrategy::SequentialDrain | PoolStrategy::StickyThenDrain => candidates()
+                    .map(|(i, _)| i)
+                    .filter(free)
+                    .min_by_key(|&i| (rt.accounts[i].requeue, i)),
                 PoolStrategy::LeastUsedWindow => {
                     candidates().map(|(i, _)| i).filter(free).min_by(|&x, &y| {
                         let (a, b) = (&rt.accounts[x], &rt.accounts[y]);
@@ -543,6 +593,58 @@ impl PoolRouter {
                 (x, y) => x.or(y),
             };
         }
+        // Nothing is ready. Like magpie's probeOne: ask the one whose guessed rest for a
+        // passing failure (a rate limit, an overload, an upstream or transport error)
+        // ends soonest, once, rather than answer 429 for a rest the upstream never named.
+        // Rests the upstream named, and credit, quota or restriction rests, are kept.
+        let probe = visited
+            .iter()
+            .filter_map(|pid| st.pools.get(pid).map(|rt| (pid, rt)))
+            .filter(|(_, rt)| rt.pool.enabled)
+            .flat_map(|(pid, rt)| {
+                rt.accounts
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, a)| (pid, i, a))
+            })
+            .filter(|(_, _, a)| {
+                a.summary.enabled
+                    && a.secret.is_some()
+                    && a.in_flight == 0
+                    && !excluded.contains(&a.summary.id)
+                    && matches!(
+                        a.rest,
+                        Some((
+                            Failure::Rate
+                                | Failure::Overloaded
+                                | Failure::Server
+                                | Failure::Transport,
+                            false
+                        ))
+                    )
+            })
+            .min_by_key(|(_, i, a)| (a.state.until().unwrap_or(i64::MAX), *i))
+            .map(|(pid, i, _)| (pid.clone(), i));
+        if let Some((pid, i)) = probe
+            && let Some(rt) = st.pools.get_mut(&pid)
+        {
+            let a = &mut rt.accounts[i];
+            a.in_flight += 1;
+            a.last_used_at = Some(now);
+            let lease = PoolLease {
+                router: Arc::clone(self),
+                space_id: rt.pool.space_id.clone(),
+                pool_id: pid,
+                account_id: a.summary.id.clone(),
+                kind: a.summary.kind,
+                secret: a.secret.clone().expect("checked above"),
+                base: a.base.clone(),
+            };
+            drop(st);
+            self.persist(recovered);
+            tracing::debug!(account = %lease.account_id, "probing a resting pool account");
+            return Ok(lease);
+        }
         drop(st);
         self.persist(recovered);
         Err(AcquireError::Exhausted { retry_at })
@@ -551,7 +653,8 @@ impl PoolRouter {
     /// Records how the upstream answered `lease`'s request.
     pub fn report(&self, lease: &PoolLease, outcome: Outcome<'_>) {
         let now = now_ms();
-        let mut st = self.lock();
+        let mut guard = self.lock();
+        let st: &mut State = &mut guard;
         let Some(rt) = st.pools.get_mut(&lease.pool_id) else {
             return;
         };
@@ -567,27 +670,70 @@ impl PoolRouter {
         let mut changed = false;
         let mut reason = String::new();
         match outcome {
-            Outcome::Transport => return,
-            Outcome::Rejected { status } => {
+            Outcome::Failed {
+                failure: Failure::Refused,
+                ..
+            } => return,
+            Outcome::Failed {
+                failure: Failure::Auth,
+                status,
+                ..
+            } => {
                 a.state = PoolAccountState::AuthFailed {
-                    message: format!("upstream answered {status}"),
+                    message: if status == 0 {
+                        "the key is not a valid header value".into()
+                    } else {
+                        format!("upstream answered {status}")
+                    },
                 };
-                reason = format!("upstream_{status}");
+                reason = Failure::Auth.code().into();
                 changed = true;
             }
-            Outcome::RateLimited { status, headers } => {
-                let until = reset_at(headers, now)
-                    .unwrap_or(now + self.config.default_cooldown.as_millis() as i64);
-                reason = format!("upstream_{status}");
+            Outcome::Failed {
+                failure,
+                status,
+                headers,
+                body,
+            } => {
+                let stated = headers
+                    .and_then(|h| reset_at(h, now))
+                    .or_else(|| failover::reset_in_body(body, now));
+                let Some((until, named)) =
+                    failover::rest_until(failure, stated, &mut a.strikes, now)
+                else {
+                    return;
+                };
+                reason = failure.code().into();
+                a.rest = Some((failure, named));
+                if failure == Failure::Rate
+                    && rt.pool.rate_limit_placement == RateLimitPlacement::ToBack
+                {
+                    st.requeue_seq += 1;
+                    a.requeue = st.requeue_seq;
+                }
                 a.state = PoolAccountState::Exhausted {
                     until,
-                    reason: reason.clone(),
+                    reason: if status == 0 {
+                        reason.clone()
+                    } else {
+                        format!("{reason} (upstream {status})")
+                    },
                 };
                 changed = true;
             }
             Outcome::Response { status, headers } => {
                 if !(200..300).contains(&status) {
                     return;
+                }
+                a.strikes = Strikes::default();
+                // A probed account that answered is back before its guessed rest ends.
+                if matches!(a.rest, Some((_, false)))
+                    && matches!(a.state, PoolAccountState::Exhausted { .. })
+                {
+                    a.state = PoolAccountState::Ready;
+                    a.rest = None;
+                    reason = "recovered".into();
+                    changed = true;
                 }
                 if a.window_started_at.is_none_or(|s| now - s >= WINDOW_MS) {
                     a.window_started_at = Some(now);
@@ -636,7 +782,7 @@ impl PoolRouter {
             until,
             ts: now,
         });
-        drop(st);
+        drop(guard);
         if let Some(e) = event {
             tracing::info!(
                 pool = %e.pool_id,
@@ -764,6 +910,7 @@ impl PoolRouter {
                 .drain_threshold_pct
                 .unwrap_or(DEFAULT_DRAIN_THRESHOLD_PCT),
             sticky_ttl_secs: req.sticky_ttl_secs.unwrap_or(DEFAULT_STICKY_TTL_SECS),
+            rate_limit_placement: req.rate_limit_placement.unwrap_or_default(),
             fallback_pool_id: req.fallback_pool_id,
             is_default: req.make_default.unwrap_or(false),
             enabled: true,

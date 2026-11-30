@@ -795,17 +795,33 @@ impl Orchestrator {
     }
 
     /// Closes a session (terminal). Works for live and failed sessions.
-    pub async fn close_session(&self, id: &SessionId) -> CoreResult<()> {
-        if let Some(tx) = self.live_sender(id) {
-            let (reply, rx) = oneshot::channel();
-            if tx.send(Command::Close { reply }).await.is_ok()
-                && let Ok(res) = rx.await
-            {
-                return res;
-            }
-            // Actor exited concurrently (e.g., agent crashed to Failed): fall through to
-            // close the non-live session cleanly.
+    /// Asks a live actor to close its session. `None` when the actor is gone or is
+    /// winding down after its harness failed (it refuses commands then), so the caller
+    /// closes the stored session itself once the actor has let go of it.
+    async fn close_live(
+        &self,
+        tx: &mpsc::Sender<Command>,
+        id: &SessionId,
+    ) -> Option<CoreResult<()>> {
+        let (reply, rx) = oneshot::channel();
+        tx.send(Command::Close { reply }).await.ok()?;
+        match rx.await.ok()? {
+            Ok(()) => Some(Ok(())),
+            Err(e) => match self.db.get_session(id).await.map(|s| s.status) {
+                Ok(SessionStatus::Failed) => None,
+                _ => Some(Err(e)),
+            },
         }
+    }
+
+    pub async fn close_session(&self, id: &SessionId) -> CoreResult<()> {
+        if let Some(tx) = self.live_sender(id)
+            && let Some(res) = self.close_live(&tx, id).await
+        {
+            return res;
+        }
+        // Actor exited concurrently (e.g., agent crashed to Failed): fall through to
+        // close the non-live session cleanly.
         // Hold the slot so the session cannot be resumed while it is being closed. An
         // actor that is exiting still holds it for a moment, so retry briefly.
         let mut attempts = 0;
@@ -813,13 +829,10 @@ impl Orchestrator {
             match self.reserve(id) {
                 Ok(r) => break r,
                 Err(_) => {
-                    if let Some(tx) = self.live_sender(id) {
-                        let (reply, rx) = oneshot::channel();
-                        if tx.send(Command::Close { reply }).await.is_ok()
-                            && let Ok(res) = rx.await
-                        {
-                            return res;
-                        }
+                    if let Some(tx) = self.live_sender(id)
+                        && let Some(res) = self.close_live(&tx, id).await
+                    {
+                        return res;
                     }
                     attempts += 1;
                     if attempts >= CLOSE_RETRIES {

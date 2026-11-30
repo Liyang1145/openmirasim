@@ -63,7 +63,8 @@ pub struct AccountChange {
 }
 
 const POOL_COLS: &str = "id, space_id, name, provider, strategy, drain_threshold_pct,
-    sticky_ttl_secs, fallback_pool_id, is_default, enabled, created_at, updated_at";
+    sticky_ttl_secs, fallback_pool_id, is_default, enabled, created_at, updated_at,
+    rate_limit_placement";
 const ACCOUNT_COLS: &str = "id, pool_id, label, priority, kind, upstream_base_url,
     has_egress_proxy, max_concurrency, soft_limit_requests_5h, enabled, created_at,
     updated_at, secret_ciphertext";
@@ -82,6 +83,7 @@ fn pool_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubscriptionPool> {
         enabled: r.get(9)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
+        rate_limit_placement: parse_enum(12, &r.get::<_, String>(12)?)?,
     })
 }
 
@@ -309,8 +311,8 @@ impl Db {
             tx.execute(
                 "INSERT INTO subscription_pools (id, space_id, name, provider, strategy,
                      drain_threshold_pct, sticky_ttl_secs, fallback_pool_id, is_default,
-                     enabled, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?10)",
+                     enabled, created_at, updated_at, rate_limit_placement)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?10, ?11)",
                 params![
                     pool.id.as_str(),
                     pool.space_id.as_str(),
@@ -322,6 +324,7 @@ impl Db {
                     pool.fallback_pool_id.as_ref().map(|p| p.as_str()),
                     pool.enabled,
                     pool.created_at,
+                    enum_str(&pool.rate_limit_placement),
                 ],
             )
             .map_err(|e| unique_name(e, &pool.name))?;
@@ -374,6 +377,9 @@ impl Db {
             if let Some(t) = req.sticky_ttl_secs {
                 pool.sticky_ttl_secs = t;
             }
+            if let Some(r) = req.rate_limit_placement {
+                pool.rate_limit_placement = r;
+            }
             if req.clear_fallback == Some(true) {
                 pool.fallback_pool_id = None;
             } else if let Some(fb) = req.fallback_pool_id.clone() {
@@ -387,7 +393,7 @@ impl Db {
             tx.execute(
                 "UPDATE subscription_pools SET name = ?2, strategy = ?3,
                      drain_threshold_pct = ?4, sticky_ttl_secs = ?5, fallback_pool_id = ?6,
-                     enabled = ?7, updated_at = ?8
+                     enabled = ?7, updated_at = ?8, rate_limit_placement = ?9
                  WHERE id = ?1",
                 params![
                     id.as_str(),
@@ -398,6 +404,7 @@ impl Db {
                     pool.fallback_pool_id.as_ref().map(|p| p.as_str()),
                     pool.enabled,
                     pool.updated_at,
+                    enum_str(&pool.rate_limit_placement),
                 ],
             )
             .map_err(|e| unique_name(e, &pool.name))?;

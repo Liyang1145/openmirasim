@@ -38,6 +38,7 @@ chacha20poly1305.workspace = true
 reqwest.workspace = true
 libc.workspace = true
 bytes.workspace = true
+regex = "1"
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

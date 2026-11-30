@@ -53,6 +53,19 @@ pub enum PoolStrategy {
     LeastUsedWindow,
 }
 
+/// Where a rate-limited account (one with quota left) goes once its rest is over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RateLimitPlacement {
+    /// Back to its own place in the order.
+    #[default]
+    KeepPlace,
+    /// Behind every account that was not rate-limited, so the load rotates instead of
+    /// always returning to the first account.
+    ToBack,
+}
+
 /// What kind of upstream credential an account holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +127,9 @@ pub struct SubscriptionPool {
     /// Reported window usage (percent) at which an account starts draining.
     pub drain_threshold_pct: u8,
     pub sticky_ttl_secs: u32,
+    /// Where a rate-limited account goes once its rest is over.
+    #[serde(default)]
+    pub rate_limit_placement: RateLimitPlacement,
     /// Pool (same space and provider) used once every account here is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -206,6 +222,9 @@ pub struct CreatePoolRequest {
     pub sticky_ttl_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub rate_limit_placement: Option<RateLimitPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub fallback_pool_id: Option<PoolId>,
     /// Make it the space's default pool for `provider`. The first pool for a provider
     /// becomes the default regardless.
@@ -230,6 +249,9 @@ pub struct UpdatePoolRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sticky_ttl_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rate_limit_placement: Option<RateLimitPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fallback_pool_id: Option<PoolId>,
