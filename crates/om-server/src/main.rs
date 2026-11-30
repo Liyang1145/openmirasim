@@ -18,6 +18,7 @@
 //! - `OM_STATIC_DIR`: optional compiled Web frontend directory (auto-detects `apps/web/dist` when present)
 //! - `OM_CORS_ORIGIN`: optional allowed CORS origin (e.g. `http://127.0.0.1:5173`)
 //! - `OM_SPACE_NAME`: default space name (default `default`)
+//! - `OM_EXTERNAL_AGENTS_FILE`: host-controlled JSON list of ACP programs shared with the default space
 //! - `OM_FAKE_AGENT_BIN`: optional path to `om-fake-acp-agent` to register `"fake-acp"` harness
 
 use om_core::proxy::ProviderKind;
@@ -28,6 +29,7 @@ use om_server::auth::Auth;
 use om_server::db::Db;
 use om_server::harness::{
     GuiBridgeConfig, GuiBridgeHarness, HarnessRegistry, RemoteScreenRegistry,
+    load_external_acp_agents,
 };
 use om_server::orchestrator::{Orchestrator, OrchestratorConfig};
 use om_server::proxy::{CreditRates, KeyProxy, ProviderConfig, ProxyConfig};
@@ -328,6 +330,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         false
     };
+
+    if let Some(path) = env_non_empty("OM_EXTERNAL_AGENTS_FILE") {
+        let count =
+            load_external_acp_agents(std::path::Path::new(&path), &registry, &default_space_id)?;
+        tracing::info!(agents = count, "registered external ACP agent programs");
+    }
 
     let mut orchestrator = Orchestrator::new(
         db,

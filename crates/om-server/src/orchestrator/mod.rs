@@ -310,8 +310,8 @@ impl Orchestrator {
         }
     }
 
-    fn harness_for(&self, id: &str) -> CoreResult<Arc<dyn Harness>> {
-        self.registry.require(id)
+    fn harness_for(&self, id: &str, space: &SpaceId) -> CoreResult<Arc<dyn Harness>> {
+        self.registry.require_for_space(id, space)
     }
 
     fn spawn_actor(
@@ -404,7 +404,7 @@ impl Orchestrator {
         config: SessionConfig,
         created_by: Option<MemberId>,
     ) -> CoreResult<SessionSummary> {
-        self.create_session_with_access(space_id, config, created_by, None)
+        self.create_session_with_access(space_id, config, created_by, None, None)
             .await
     }
 
@@ -417,8 +417,54 @@ impl Orchestrator {
         owner: MemberId,
         settings: ScopedSessionAccess,
     ) -> CoreResult<SessionSummary> {
-        self.create_session_with_access(space_id, config, Some(owner), Some(settings))
+        self.create_session_with_access(space_id, config, Some(owner), Some(settings), None)
             .await
+    }
+
+    pub(crate) fn require_shareable_harness(&self, id: &str, space: &SpaceId) -> CoreResult<()> {
+        let harness = self.harness_for(id, space)?;
+        if harness.capabilities().remote_screen {
+            return Err(CoreError::InvalidInput(
+                "a shared agent needs a sandboxed headless harness".into(),
+            ));
+        }
+        if self.key_proxy.is_none() && harness.has_private_provider_env() {
+            return Err(CoreError::InvalidInput(
+                "configure the model key proxy before sharing an agent that receives host provider credentials".into(),
+            ));
+        }
+        self.sandbox_for(SandboxMode::Bwrap)?;
+        self.workspace_manager()?;
+        Ok(())
+    }
+
+    pub(crate) async fn create_agent_share_session(
+        &self,
+        grant: crate::db::agent_shares::AgentShareGrant,
+    ) -> CoreResult<SessionSummary> {
+        grant.require_capacity()?;
+        self.require_shareable_harness(&grant.assistant.harness_id, &grant.space)?;
+        // Bubblewrap replaces cwd with the prepared guest checkout or a fresh scratch directory.
+        let config = SessionConfig {
+            harness_id: grant.assistant.harness_id,
+            model: grant.assistant.model,
+            workspace_id: grant.assistant.workspace_id,
+            cwd: String::new(),
+            sandbox: SandboxMode::Bwrap,
+            title: Some(grant.share.name),
+        };
+        self.create_session_with_access(
+            grant.space,
+            config,
+            Some(grant.share.created_by),
+            Some(ScopedSessionAccess {
+                private: true,
+                shared: false,
+                requester_approvals_only: true,
+            }),
+            Some(grant.share.id),
+        )
+        .await
     }
 
     fn policy_for(&self, access: Option<ScopedSessionAccess>) -> ApprovalPolicy {
@@ -438,8 +484,10 @@ impl Orchestrator {
         mut config: SessionConfig,
         created_by: Option<MemberId>,
         access: Option<ScopedSessionAccess>,
+        guest_share: Option<String>,
     ) -> CoreResult<SessionSummary> {
-        let harness = self.harness_for(&config.harness_id)?;
+        let guest = guest_share.is_some();
+        let harness = self.harness_for(&config.harness_id, &space_id)?;
         self.sandbox_for(config.sandbox)?;
         // Sandboxed sessions never run in a caller-chosen host directory: they get a
         // worktree of their workspace, or a private scratch dir.
@@ -462,7 +510,13 @@ impl Orchestrator {
         };
         let created = self
             .db
-            .create_session_with_access(space_id, config.clone(), created_by.clone(), access)
+            .create_session_with_access(
+                space_id,
+                config.clone(),
+                created_by.clone(),
+                access,
+                guest_share,
+            )
             .await;
         let (summary, event) = match created {
             Ok(v) => v,
@@ -491,10 +545,21 @@ impl Orchestrator {
                     ],
                 )
                 .await;
+            if guest {
+                self.db.release_agent_share_slot(&summary.id).await?;
+            }
             return Err(e);
         }
         self.hub.publish(std::slice::from_ref(&event));
-        let reservation = self.reserve(&summary.id)?;
+        let reservation = match self.reserve(&summary.id) {
+            Ok(reservation) => reservation,
+            Err(e) => {
+                if guest {
+                    self.db.release_agent_share_slot(&summary.id).await?;
+                }
+                return Err(e);
+            }
+        };
         let (sandbox, grant) = match self
             .session_sandbox(&summary.id, &summary.space_id, &config)
             .await
@@ -518,6 +583,9 @@ impl Orchestrator {
                     .await;
                 if let Ok(evs) = failed {
                     self.hub.publish(&evs);
+                }
+                if guest {
+                    self.db.release_agent_share_slot(&summary.id).await?;
                 }
                 return Err(e);
             }
@@ -556,7 +624,7 @@ impl Orchestrator {
         };
         let summary = self.db.get_session(id).await?;
         summary.status.transition(SessionStatus::Starting)?;
-        let harness = self.harness_for(&summary.config.harness_id)?;
+        let harness = self.harness_for(&summary.config.harness_id, &summary.space_id)?;
         let access = self
             .db
             .scoped_policy(id)

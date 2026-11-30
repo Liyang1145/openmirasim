@@ -3,12 +3,14 @@
 //! [`crate::orchestrator::Orchestrator`], [`crate::auth::Auth`],
 //! [`crate::workspace::WorkspaceManager`], and [`crate::db::Db`].
 
+mod agent_shares;
 pub mod auth;
 mod credits;
 pub mod hub;
 pub mod pty_ws;
 pub mod push;
 mod session_sharing;
+mod team;
 mod team_invites;
 mod usage_dashboard;
 pub mod ws;
@@ -119,6 +121,7 @@ pub(super) struct GatewayState {
     pub(super) goals: GoalRunner,
     pub(super) dispatcher: Dispatcher,
     pub(super) hub: HubStore,
+    pub(super) team: crate::team::TeamService,
     pub(super) probe_cache: ProbeCache,
 }
 
@@ -190,6 +193,7 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         goals,
         dispatcher,
         hub,
+        team: crate::team::TeamService::new(state.orchestrator.clone()),
         probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
     };
 
@@ -207,6 +211,8 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         )
         .route("/tokens/{id}", delete(revoke_token))
         .merge(team_invites::authenticated())
+        .merge(team::routes())
+        .merge(agent_shares::authenticated())
         .merge(session_sharing::routes())
         // Harnesses & key proxy providers (W1-4 / W2-2)
         .route("/harnesses", get(list_harnesses))
@@ -292,7 +298,12 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .route("/healthz", get(healthz))
         .route("/ws/events", get(ws::ws_events_handler))
         .route("/ws/pty/{id}", get(pty_ws::ws_pty_handler))
-        .nest("/api/v1", api_routes.merge(team_invites::public()));
+        .nest(
+            "/api/v1",
+            api_routes
+                .merge(team_invites::public())
+                .merge(agent_shares::external()),
+        );
 
     if let Some(dir) = &state.config.static_dir {
         let index = dir.join("index.html");
@@ -551,7 +562,11 @@ async fn list_harnesses(
 ) -> ApiResult<Json<ListHarnessesResponse>> {
     gw.auth.require(&principal, Action::ViewSessions)?;
     Ok(Json(ListHarnessesResponse {
-        harnesses: gw.app.orchestrator.registry().list(),
+        harnesses: gw
+            .app
+            .orchestrator
+            .registry()
+            .list_for_space(&principal.space_id),
     }))
 }
 
@@ -577,6 +592,12 @@ async fn probe_harnesses(
             fresh
         }
     };
+    let allowed = gw
+        .app
+        .orchestrator
+        .registry()
+        .list_for_space(&principal.space_id);
+    probes.retain(|probe| allowed.iter().any(|agent| agent.id == probe.id));
     if !principal.can(Action::ManageWorkspaces) {
         for report in &mut probes {
             report.binary_path = None;

@@ -9,6 +9,7 @@
 //! - Readers run on `spawn_blocking` with read-only connections; WAL lets them proceed
 //!   while the writer commits.
 
+pub(crate) mod agent_shares;
 mod audit;
 pub(crate) mod credits;
 mod members;
@@ -20,7 +21,9 @@ mod migrations;
 mod pools;
 mod schedules;
 pub(crate) mod session_sharing;
+pub(crate) mod team;
 mod team_invites;
+pub(crate) mod team_tasks;
 #[cfg(test)]
 mod tests;
 mod usage_dashboard;
@@ -355,7 +358,7 @@ impl Db {
         config: SessionConfig,
         created_by: Option<MemberId>,
     ) -> CoreResult<(SessionSummary, SessionEvent)> {
-        self.create_session_with_access(space_id, config, created_by, None)
+        self.create_session_with_access(space_id, config, created_by, None, None)
             .await
     }
 
@@ -367,6 +370,7 @@ impl Db {
         config: SessionConfig,
         created_by: Option<MemberId>,
         access: Option<ScopedSessionAccess>,
+        guest_share: Option<String>,
     ) -> CoreResult<(SessionSummary, SessionEvent)> {
         self.write(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
@@ -386,6 +390,10 @@ impl Db {
             .map_err(storage)?;
             if let Some(settings) = access {
                 session_sharing::insert_policy(&tx, &id, &space_id, created_by.as_ref(), settings)?;
+            }
+            // A guest session takes one of its share's slots in the same transaction.
+            if let Some(share_id) = guest_share {
+                agent_shares::bind_session(&tx, &share_id, &id, &space_id, created_by.as_ref(), access, &config)?;
             }
             let mut events = append_in_tx(
                 &tx,
