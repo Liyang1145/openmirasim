@@ -15,6 +15,7 @@ import {
   deleteServerProfile,
   isConnectCode,
   isTauriDesktop,
+  splitConnectCode,
   listServerProfiles,
   openGateway,
   LOCAL_PROFILE_ID,
@@ -57,6 +58,8 @@ export function ConnectView({
   const desktopMode = isTauriDesktop();
   const [joining, setJoining] = useState(hasJoinInProgress);
   const [startingLocal, setStartingLocal] = useState(false);
+  // A pasted connection code with an invite inside goes to the join form.
+  const [joinSeed, setJoinSeed] = useState<string | null>(null);
 
   const handleUseLocal = async () => {
     setLocalError(null);
@@ -151,6 +154,16 @@ export function ConnectView({
     // keeps the code (stable), the session uses the tunnel's local URL.
     let target = cleanUrl;
     if (isConnectCode(cleanUrl)) {
+      try {
+        if (splitConnectCode(cleanUrl).invite) {
+          setJoinSeed(cleanUrl);
+          setJoining(true);
+          return;
+        }
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+        return;
+      }
       try {
         target = await openGateway(cleanUrl);
       } catch (err) {
@@ -249,7 +262,7 @@ export function ConnectView({
           </div>
         )}
 
-        {joining ? <JoinSpace initialServerUrl={initialServerUrl} onConnect={onConnectServer} /> : <form onSubmit={(e) => void handleSubmit(e)}>
+        {joining ? <JoinSpace key={joinSeed ?? ""} initialServerUrl={joinSeed ?? initialServerUrl} onConnect={onConnectServer} /> : <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="field">
             <label htmlFor="server-url-input">中心服务器地址或连接码</label>
             <input
@@ -259,7 +272,19 @@ export function ConnectView({
               inputMode="url"
               spellCheck={false}
               value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
+              onChange={(e) => {
+                const value = e.target.value;
+                setServerUrl(value);
+                // A connection code with an invite inside: go straight to joining.
+                try {
+                  if (isConnectCode(value) && splitConnectCode(value).invite) {
+                    setJoinSeed(value.trim());
+                    setJoining(true);
+                  }
+                } catch {
+                  // Damaged or partial code: the submit reports it.
+                }
+              }}
               placeholder="http://127.0.0.1:4939 或 omc1.…"
               required
             />

@@ -1,6 +1,9 @@
 import { ArrowRight, Check, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { computeProfileId, isTauriDesktop, normalizeServerUrl, saveProfileTokenToKeychain } from "../desktop/tauriBridge";
+import {
+  computeProfileId, isConnectCode, isTauriDesktop, normalizeServerUrl, openGateway, saveProfileTokenToKeychain,
+  saveServerProfile, splitConnectCode,
+} from "../desktop/tauriBridge";
 import { HttpOpenMirasimClient } from "../protocol/httpClient";
 import { claimJoin, submitJoin } from "../protocol/teamClient";
 
@@ -58,8 +61,13 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
     const saved = readPending();
     return saved && (!invitationCode() || saved.code === invitationCode()) ? saved : null;
   });
-  const [server, setServer] = useState(pending?.server || initialServerUrl);
-  const [code, setCode] = useState(invitationCode() || pending?.code || "");
+  // A connection code may carry the invite: the server field keeps the code alone.
+  const seed = (() => {
+    try { return isConnectCode(initialServerUrl) ? splitConnectCode(initialServerUrl) : null; }
+    catch { return null; }
+  })();
+  const [server, setServer] = useState(pending?.server || seed?.base || initialServerUrl);
+  const [code, setCode] = useState(invitationCode() || pending?.code || seed?.invite || "");
   const [name, setName] = useState(pending?.name || "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -75,7 +83,12 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
     setBusy(true);
     setError("");
     try {
-      const url = normalizeServerUrl(server);
+      // `url` names the server (a URL, or a connection code without invite) and stays
+      // stable; `net` is where requests go (the gateway tunnel's local port for a code).
+      const raw = server.trim();
+      const viaGateway = isConnectCode(raw);
+      const url = viaGateway ? splitConnectCode(raw).base : normalizeServerUrl(raw);
+      const net = viaGateway ? await openGateway(url) : url;
       const invite = code.trim();
       const displayName = name.trim();
       if (!invite || !displayName) return;
@@ -85,21 +98,25 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
         // Persist before either network operation. Retrying a lost response reuses both secrets.
         sessionStorage.setItem(JOIN_KEY, JSON.stringify(record));
         setPending(record);
-        await submitJoin(url, { code: invite, display_name: displayName, claim_secret: record.claim }, request.signal);
+        await submitJoin(net, { code: invite, display_name: displayName, claim_secret: record.claim }, request.signal);
         record = { ...record, submitted: true };
         sessionStorage.setItem(JOIN_KEY, JSON.stringify(record));
         setPending(record);
       }
-      const claim = await claimJoin(url, { claim_secret: record.claim, device_secret: record.device }, request.signal);
+      const claim = await claimJoin(net, { claim_secret: record.claim, device_secret: record.device }, request.signal);
       if (claim.status === "pending" || claim.status === "denied") {
         setStatus(claim.status);
         return;
       }
       const token = claim.status === "joined" ? claim.issued.secret : record.device;
-      if (claim.status === "claimed") await new HttpOpenMirasimClient(url, token).getMe();
+      if (claim.status === "claimed") await new HttpOpenMirasimClient(net, token).getMe();
       if (request.signal.aborted) return;
-      if (isTauriDesktop()) await saveProfileTokenToKeychain(await computeProfileId(url), token);
-      if (await onConnect(url, token)) clearJoin();
+      if (isTauriDesktop()) {
+        const id = await computeProfileId(url);
+        await saveProfileTokenToKeychain(id, token);
+        if (viaGateway) await saveServerProfile({ id, name: "经网关的空间", serverUrl: url });
+      }
+      if (await onConnect(net, token)) clearJoin();
     } catch (err) {
       if (!request.signal.aborted) setError(err instanceof Error ? err.message : "加入失败，请重试");
     } finally {
@@ -109,8 +126,8 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
   }
 
   return <form className="team-form join-form" onSubmit={advance}>
-    <label className="field">中心服务器地址
-      <input className="input input-mono" type="url" id="join-server" value={server} required disabled={busy || pending?.submitted} onChange={e => setServer(e.target.value)} />
+    <label className="field">中心服务器地址或连接码
+      <input className="input input-mono" type="text" inputMode="url" spellCheck={false} id="join-server" value={server} required disabled={busy || pending?.submitted} onChange={e => setServer(e.target.value)} />
     </label>
     <label className="field">邀请码
       <input className="input input-mono" id="join-code" autoComplete="off" type="password" value={code}

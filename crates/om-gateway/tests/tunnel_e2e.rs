@@ -106,6 +106,7 @@ async fn a_code_with_the_wrong_key_never_reaches_the_server() {
         gateway: gateway_url,
         host: key.host_id(),
         key: *impostor.public(),
+        invite: None,
     };
     let Err(err) = om_tunnel::dial(&code).await else {
         panic!("handshake must fail");

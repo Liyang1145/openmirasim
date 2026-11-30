@@ -138,6 +138,7 @@ impl HostKey {
             gateway: gateway.trim_end_matches('/').to_string(),
             host: self.host_id(),
             key: self.public,
+            invite: None,
         }
         .encode()
     }
@@ -156,6 +157,9 @@ pub struct ConnectCode {
     pub gateway: String,
     pub host: String,
     pub key: [u8; 32],
+    /// A team invite code (`omi_…`) riding along, so one paste both reaches the server
+    /// and asks to join it. The invite keeps its own expiry, use limit and approval.
+    pub invite: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,6 +168,8 @@ struct CodeJson {
     gw: String,
     host: String,
     pk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inv: Option<String>,
 }
 
 impl ConnectCode {
@@ -173,6 +179,7 @@ impl ConnectCode {
             gw: self.gateway.clone(),
             host: self.host.clone(),
             pk: B64.encode(self.key),
+            inv: self.invite.clone(),
         })
         .expect("serializable");
         format!("{CODE_PREFIX}{}", B64.encode(json))
@@ -203,11 +210,26 @@ impl ConnectCode {
         if host_id_of(&pk) != c.host {
             return Err("connection code's host id does not match its key".into());
         }
+        if c.inv
+            .as_ref()
+            .is_some_and(|i| i.is_empty() || i.len() > 256)
+        {
+            return Err("connection code carries an invalid invite".into());
+        }
         Ok(Self {
             gateway: c.gw.trim_end_matches('/').to_string(),
             host: c.host,
             key: pk,
+            invite: c.inv,
         })
+    }
+
+    /// The same code without its invite: what a saved profile keeps.
+    pub fn without_invite(&self) -> Self {
+        Self {
+            invite: None,
+            ..self.clone()
+        }
     }
 }
 
@@ -506,6 +528,15 @@ mod tests {
         assert!(json.contains(&key.host_id()));
         assert!(ConnectCode::decode(&forged.encode()).is_err());
         assert!(ConnectCode::decode("omc1.???").is_err());
+
+        // An invite rides along and is dropped for saving.
+        let with = ConnectCode {
+            invite: Some("omi_abc".into()),
+            ..c.clone()
+        };
+        let back = ConnectCode::decode(&with.encode()).unwrap();
+        assert_eq!(back.invite.as_deref(), Some("omi_abc"));
+        assert_eq!(back.without_invite(), c);
         assert!(ConnectCode::decode("http://x").is_err());
     }
 
