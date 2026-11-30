@@ -268,4 +268,60 @@ pub(super) const MIGRATIONS: &[&str] = &[
         updated_at          INTEGER NOT NULL
     );
     "#,
+    // v10: shared model credits, scoped to a space and funded in batches, plus the
+    // period indexes the usage dashboard reads.
+    r#"
+    CREATE TABLE model_credit_batches (
+        id          INTEGER PRIMARY KEY,
+        space_id    TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        reference   TEXT NOT NULL,
+        amount      INTEGER NOT NULL CHECK (amount > 0),
+        remaining   INTEGER NOT NULL CHECK (remaining BETWEEN 0 AND amount),
+        expires_at  INTEGER,
+        created_at  INTEGER NOT NULL,
+        UNIQUE (space_id, reference)
+    ) STRICT;
+    CREATE INDEX model_credit_active_batches ON model_credit_batches(space_id, expires_at)
+        WHERE remaining > 0;
+
+    CREATE TABLE model_credit_debt (
+        space_id    TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+        units       INTEGER NOT NULL CHECK (units >= 0)
+    ) STRICT;
+
+    CREATE TABLE model_credit_members (
+        member_id   TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+        committed   INTEGER NOT NULL DEFAULT 0 CHECK (committed >= 0),
+        cap         INTEGER CHECK (cap >= 0)
+    ) STRICT;
+
+    CREATE TABLE model_credit_calls (
+        id          TEXT PRIMARY KEY,
+        space_id    TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        member_id   TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_id     TEXT NOT NULL,
+        provider    TEXT NOT NULL,
+        model       TEXT NOT NULL,
+        reserved    INTEGER NOT NULL CHECK (reserved > 0),
+        charged     INTEGER CHECK (charged >= 0),
+        state       TEXT NOT NULL CHECK (state IN ('held', 'measured', 'rejected', 'unverified')),
+        usage       TEXT,
+        created_at  INTEGER NOT NULL,
+        settled_at  INTEGER
+    ) STRICT;
+    CREATE INDEX model_credit_calls_space ON model_credit_calls(space_id, id DESC);
+    CREATE INDEX model_credit_calls_member ON model_credit_calls(space_id, member_id, id DESC);
+
+    CREATE TABLE model_credit_holds (
+        call_id     TEXT NOT NULL REFERENCES model_credit_calls(id) ON DELETE CASCADE,
+        batch_id    INTEGER NOT NULL REFERENCES model_credit_batches(id) ON DELETE CASCADE,
+        units       INTEGER NOT NULL CHECK (units > 0),
+        PRIMARY KEY (call_id, batch_id)
+    ) STRICT;
+    CREATE INDEX model_credit_calls_space_period
+        ON model_credit_calls(space_id, created_at DESC, id DESC);
+    CREATE INDEX model_credit_calls_member_period
+        ON model_credit_calls(space_id, member_id, created_at DESC, id DESC);
+    "#,
 ];

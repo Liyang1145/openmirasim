@@ -7,6 +7,7 @@
 use super::hub::EventHub;
 use crate::approval::{self, ApprovalPolicy, PolicyRequest, Remembered, Verdict};
 use crate::db::{ApprovalOutcome, ApprovalRule, Db, StoredApproval};
+use crate::proxy::CreditTurn;
 use futures::StreamExt;
 use om_core::approval::{ApprovalDecision, ApprovalRecord, ApprovalStatus};
 use om_core::content::Prompt;
@@ -89,6 +90,8 @@ struct Actor {
     id: SessionId,
     status: SessionStatus,
     turn: Option<TurnId>,
+    /// Who the proxy bills a metered model call to while a turn runs.
+    credit_turn: Option<CreditTurn>,
     pending: HashSet<ApprovalId>,
     session: Option<Box<dyn HarnessSession>>,
     config: SessionConfig,
@@ -187,9 +190,16 @@ impl Actor {
             .session
             .as_ref()
             .ok_or_else(|| CoreError::Harness("harness not started".into()))?;
-        // Ask the harness first so a refused prompt leaves no trace in the stream.
-        session.prompt(prompt.clone()).await?;
         let turn_id = TurnId::new();
+        // Some harnesses call the model before their prompt operation returns.
+        if let Some(credit_turn) = &self.credit_turn {
+            credit_turn.begin(member.as_ref(), &turn_id);
+        }
+        // Ask the harness first so a refused prompt leaves no trace in the stream.
+        if let Err(err) = session.prompt(prompt.clone()).await {
+            self.clear_credit_turn();
+            return Err(err);
+        }
         self.turn = Some(turn_id.clone());
         let mut payloads = Vec::new();
         if let Some(queued_id) = from_queue {
@@ -359,7 +369,13 @@ impl Actor {
         prompt: Prompt,
     ) -> CoreResult<SubmitOutcome> {
         let turn_id = self.turn.clone().expect("steer requires a running turn");
+        // A native steer would bill the steering member's prompt to the turn's payer,
+        // so another member's steer goes through cancel-and-rerun instead.
         if self.capabilities.steer
+            && self
+                .credit_turn
+                .as_ref()
+                .is_none_or(|turn| turn.allows_steer(member.as_ref()))
             && let Some(s) = &self.session
         {
             match s.steer(prompt.clone()).await {
@@ -697,7 +713,14 @@ impl Actor {
         }
     }
 
+    fn clear_credit_turn(&self) {
+        if let Some(credit_turn) = &self.credit_turn {
+            credit_turn.clear();
+        }
+    }
+
     async fn on_close(&mut self) -> CoreResult<()> {
+        self.clear_credit_turn();
         if self.turn.is_some()
             && let Some(s) = &self.session
         {
@@ -793,6 +816,7 @@ impl Actor {
                     .await;
             }
             HarnessEvent::TurnEnded { stop_reason, error } => {
+                self.clear_credit_turn();
                 self.cancel_pending_approvals().await;
                 self.tool_calls.clear();
                 let mut payloads = Vec::new();
@@ -821,6 +845,7 @@ impl Actor {
     }
 
     async fn on_harness_gone(&mut self, error: Option<String>) {
+        self.clear_credit_turn();
         self.session = None;
         self.tool_calls.clear();
         self.cancel_pending_approvals().await;
@@ -862,6 +887,7 @@ pub(crate) async fn run(
     db: Db,
     hub: Arc<EventHub>,
     spec: ActorSpec,
+    credit_turn: Option<CreditTurn>,
     mut commands: mpsc::Receiver<Command>,
     on_exit: impl FnOnce() + Send + 'static,
 ) {
@@ -873,6 +899,7 @@ pub(crate) async fn run(
         id: spec.session_id.clone(),
         status: spec.status,
         turn: None,
+        credit_turn,
         pending: HashSet::new(),
         session: None,
         config: spec.config.clone(),

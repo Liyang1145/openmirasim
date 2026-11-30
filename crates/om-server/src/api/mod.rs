@@ -4,9 +4,11 @@
 //! [`crate::workspace::WorkspaceManager`], and [`crate::db::Db`].
 
 pub mod auth;
+mod credits;
 pub mod hub;
 pub mod pty_ws;
 pub mod push;
+mod usage_dashboard;
 pub mod ws;
 
 use crate::auth::Auth;
@@ -206,6 +208,8 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .route("/harnesses", get(list_harnesses))
         .route("/harnesses/probe", get(probe_harnesses))
         .route("/providers", get(list_providers))
+        .merge(credits::routes())
+        .merge(usage_dashboard::routes())
         // Workspaces (W1-2)
         .route("/workspaces", get(list_workspaces).post(register_workspace))
         .route("/workspaces/{id}", get(get_workspace))

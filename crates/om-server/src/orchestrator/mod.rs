@@ -337,6 +337,10 @@ impl Orchestrator {
         // actors shut their agents down instead of being kept alive by this callback.
         let live = Arc::downgrade(&self.live);
         let proxy = self.key_proxy.clone();
+        let credit_turn = proxy
+            .as_ref()
+            .zip(grant.as_ref())
+            .and_then(|(proxy, grant)| proxy.credit_turn(grant));
         let on_exit = move || {
             if let (Some(proxy), Some(grant)) = (&proxy, &grant) {
                 proxy.revoke_grant(&id, grant);
@@ -354,6 +358,7 @@ impl Orchestrator {
             self.db.clone(),
             self.hub.clone(),
             spec,
+            credit_turn,
             rx,
             on_exit,
         ));

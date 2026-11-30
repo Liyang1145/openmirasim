@@ -10,6 +10,7 @@
 //!   while the writer commits.
 
 mod audit;
+pub(crate) mod credits;
 mod members;
 pub use audit::{ApprovalRule, AuditEntry};
 pub use members::{Authorize, TOKEN_TOUCH_INTERVAL_MS};
@@ -20,6 +21,7 @@ mod pools;
 mod schedules;
 #[cfg(test)]
 mod tests;
+mod usage_dashboard;
 mod workspaces;
 
 pub use pools::{AccountChange, PoolSnapshot, StoredAccountState, StoredPoolAccount};
