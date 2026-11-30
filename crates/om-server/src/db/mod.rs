@@ -10,16 +10,20 @@
 //!   while the writer commits.
 
 pub(crate) mod agent_shares;
+mod artifacts;
+mod attention;
 mod audit;
 pub(crate) mod credits;
 mod members;
 pub use audit::{ApprovalRule, AuditEntry};
 pub use members::{Authorize, TOKEN_TOUCH_INTERVAL_MS};
 mod goals;
+mod issues;
 pub use goals::TurnContext;
 mod migrations;
 mod pools;
 mod schedules;
+pub(crate) mod session_branches;
 pub(crate) mod session_sharing;
 pub(crate) mod team;
 mod team_invites;
@@ -370,7 +374,7 @@ impl Db {
         config: SessionConfig,
         created_by: Option<MemberId>,
         access: Option<ScopedSessionAccess>,
-        guest_share: Option<String>,
+        setup: Option<session_branches::SessionSetup>,
     ) -> CoreResult<(SessionSummary, SessionEvent)> {
         self.write(move |conn| {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
@@ -391,9 +395,18 @@ impl Db {
             if let Some(settings) = access {
                 session_sharing::insert_policy(&tx, &id, &space_id, created_by.as_ref(), settings)?;
             }
-            // A guest session takes one of its share's slots in the same transaction.
-            if let Some(share_id) = guest_share {
-                agent_shares::bind_session(&tx, &share_id, &id, &space_id, created_by.as_ref(), access, &config)?;
+            if let Some(setup) = setup {
+                match setup.origin {
+                    // A guest session takes one of its share's slots in the same transaction.
+                    Some(session_branches::SessionOrigin::Guest(share_id)) => {
+                        agent_shares::bind_session(&tx, &share_id, &id, &space_id, created_by.as_ref(), access, &config)?;
+                    }
+                    Some(session_branches::SessionOrigin::Branch(seed)) => session_branches::bind(&tx, &id, &seed)?,
+                    None => {}
+                }
+                if let Some(wt) = setup.worktree {
+                    workspaces::insert_worktree_in(&tx, &id, &wt)?;
+                }
             }
             let mut events = append_in_tx(
                 &tx,

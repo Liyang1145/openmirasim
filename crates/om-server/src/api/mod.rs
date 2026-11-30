@@ -4,11 +4,15 @@
 //! [`crate::workspace::WorkspaceManager`], and [`crate::db::Db`].
 
 mod agent_shares;
+mod artifacts;
+mod attention;
 pub mod auth;
 mod credits;
 pub mod hub;
+mod issues;
 pub mod pty_ws;
 pub mod push;
+mod session_branches;
 mod session_sharing;
 mod team;
 mod team_invites;
@@ -213,6 +217,10 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .merge(team_invites::authenticated())
         .merge(team::routes())
         .merge(agent_shares::authenticated())
+        .merge(artifacts::routes())
+        .merge(attention::routes())
+        .merge(session_branches::routes())
+        .merge(issues::routes())
         .merge(session_sharing::routes())
         // Harnesses & key proxy providers (W1-4 / W2-2)
         .route("/harnesses", get(list_harnesses))

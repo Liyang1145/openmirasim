@@ -23,6 +23,7 @@ doc = false
 om-core.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64 = "0.22"
 futures.workspace = true
 futures-core.workspace = true
 http.workspace = true

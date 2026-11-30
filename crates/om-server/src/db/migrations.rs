@@ -511,4 +511,11 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX agent_share_sessions_share ON agent_share_sessions(share_id);
     "#,
+    // v15–v19: published artifacts, space issues, schedule execution indexes, the
+    // attention inbox and session branches.
+    include_str!("migrations/artifacts.sql"),
+    include_str!("migrations/issues.sql"),
+    include_str!("migrations/schedule_execution.sql"),
+    include_str!("migrations/attention.sql"),
+    include_str!("migrations/session_branches.sql"),
 ];

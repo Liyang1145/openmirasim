@@ -339,6 +339,7 @@ impl Scheduler {
                         outcome: RunOutcome::Skipped {
                             reason: SkipReason::Missed,
                         },
+                        execution: None,
                         manual: false,
                     };
                     this.record(run).await
@@ -432,10 +433,10 @@ impl Scheduler {
     }
 
     async fn record(&self, run: ScheduleRun) -> ScheduleRun {
-        if let Err(e) = self.db().record_schedule_run(run.clone()).await {
+        self.db().record_schedule_execution(run.clone()).await.unwrap_or_else(|e| {
             tracing::warn!(schedule = %run.schedule_id, error = %e, "recording schedule run failed");
-        }
-        run
+            run
+        })
     }
 
     async fn fire(&self, s: Schedule, slot: i64, manual: bool) -> ScheduleRun {
@@ -479,6 +480,7 @@ impl Scheduler {
             scheduled_for: slot,
             fired_at: now_ms(),
             outcome,
+            execution: None,
             manual,
         };
         tracing::info!(schedule = %s.id, manual, outcome = ?run.outcome, "schedule fired");
