@@ -13,8 +13,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   computeProfileId,
   deleteServerProfile,
+  isConnectCode,
   isTauriDesktop,
   listServerProfiles,
+  openGateway,
   LOCAL_PROFILE_ID,
   loadProfileTokenFromKeychain,
   normalizeServerUrl,
@@ -145,7 +147,18 @@ export function ConnectView({
       return;
     }
     const cleanToken = token.trim();
-    const ok = await onConnectServer(cleanUrl, cleanToken);
+    // A connection code reaches the server through its gateway's tunnel; the profile
+    // keeps the code (stable), the session uses the tunnel's local URL.
+    let target = cleanUrl;
+    if (isConnectCode(cleanUrl)) {
+      try {
+        target = await openGateway(cleanUrl);
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+    const ok = await onConnectServer(target, cleanToken);
     if (ok && desktopMode) {
       const id = await computeProfileId(cleanUrl);
       await saveProfileTokenToKeychain(id, cleanToken);
@@ -238,14 +251,16 @@ export function ConnectView({
 
         {joining ? <JoinSpace initialServerUrl={initialServerUrl} onConnect={onConnectServer} /> : <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="field">
-            <label htmlFor="server-url-input">中心服务器地址</label>
+            <label htmlFor="server-url-input">中心服务器地址或连接码</label>
             <input
               id="server-url-input"
               className="input input-mono"
-              type="url"
+              type="text"
+              inputMode="url"
+              spellCheck={false}
               value={serverUrl}
               onChange={(e) => setServerUrl(e.target.value)}
-              placeholder="http://127.0.0.1:4939"
+              placeholder="http://127.0.0.1:4939 或 omc1.…"
               required
             />
           </div>

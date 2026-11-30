@@ -55,6 +55,11 @@ fn validate_server_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("server_url cannot be empty".into());
     }
+    // A gateway connection code stands in for the URL; its tunnel is opened on connect.
+    if trimmed.starts_with(om_tunnel::CODE_PREFIX) {
+        om_tunnel::ConnectCode::decode(trimmed)?;
+        return Ok(trimmed.to_string());
+    }
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid server_url: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}

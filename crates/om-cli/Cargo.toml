@@ -8,6 +8,7 @@ description = "CLI, scriptable ctl control plane, and TUI client for OpenMirasim
 
 [dependencies]
 om-core.workspace = true
+om-tunnel.workspace = true
 bytes.workspace = true
 clap.workspace = true
 crossterm.workspace = true

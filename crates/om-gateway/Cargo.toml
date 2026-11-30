@@ -1,0 +1,23 @@
+[package]
+name = "om-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Private relay node: OpenMirasim servers dial out to it, clients reach them through it, and it only ever sees ciphertext"
+
+[dependencies]
+axum.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+om-tunnel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true

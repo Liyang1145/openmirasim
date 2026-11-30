@@ -163,6 +163,48 @@ async fn start_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
     .map_err(|e| format!("start local server task failed: {e}"))?
 }
 
+/// Gateway tunnels opened in this run: connection code -> local URL.
+#[derive(Default)]
+struct Tunnels(Mutex<std::collections::HashMap<String, String>>);
+
+/// Opens (or reuses) a local port that tunnels, end-to-end encrypted, to the server a
+/// gateway connection code names, and returns its `http://127.0.0.1:…` URL.
+#[tauri::command]
+async fn open_gateway(app: AppHandle, code: String) -> Result<String, String> {
+    let code = code.trim().to_string();
+    let existing = {
+        let tunnels = app.state::<Tunnels>();
+        let map = tunnels.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&code).cloned()
+    };
+    if let Some(url) = existing {
+        return Ok(url);
+    }
+    let parsed = om_tunnel::ConnectCode::decode(&code)?;
+    // Fail now, with a clear message, if the server cannot be reached.
+    om_tunnel::dial(&parsed)
+        .await
+        .map_err(|e| format!("无法经网关连接到服务器：{e}"))?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("cannot open a local tunnel port: {e}"))?;
+    let url = format!(
+        "http://{}",
+        listener.local_addr().map_err(|e| e.to_string())?
+    );
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = om_tunnel::serve_client(parsed, listener).await {
+            eprintln!("gateway tunnel stopped: {e}");
+        }
+    });
+    app.state::<Tunnels>()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(code, url.clone());
+    Ok(url)
+}
+
 #[tauri::command]
 fn local_server_status(app: AppHandle) -> Option<LocalServerInfo> {
     app.state::<LocalServer>().status()
@@ -224,6 +266,7 @@ fn show_main_window(app: &AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .manage(LocalServer::default())
+        .manage(Tunnels::default())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let show_i = MenuItem::with_id(app, "show", "打开工作台", true, None::<&str>)?;
@@ -281,6 +324,7 @@ pub fn run() {
             start_local_server,
             local_server_status,
             stop_local_server,
+            open_gateway,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenMirasim desktop shell")
