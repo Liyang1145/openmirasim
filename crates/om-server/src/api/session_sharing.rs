@@ -93,11 +93,13 @@ async fn change(
     id: String,
     edit: AccessChange,
 ) -> ApiResult<Json<SessionAccess>> {
+    let space = p.space_id.clone();
     let access = gw
         .app
         .orchestrator
         .db()
         .change_session_access(SessionId(id), p, edit)
         .await?;
+    gw.team.touch_space(&space).await?;
     Ok(Json(access))
 }

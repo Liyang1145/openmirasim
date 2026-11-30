@@ -20,6 +20,7 @@
 //! - [`dispatch`]: one session handing a prompt to another (W4-1).
 //! - [`error`]: shared error type.
 
+pub mod agent_shares;
 pub mod api;
 pub mod approval;
 pub mod auth;
@@ -38,6 +39,7 @@ pub mod schedule;
 pub mod session;
 pub mod session_sharing;
 pub mod subscription_pool;
+pub mod team;
 pub mod team_invites;
 pub mod usage_dashboard;
 pub mod workspace;
