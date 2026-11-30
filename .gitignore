@@ -23,3 +23,4 @@ playwright-report/
 .env.local
 .DS_Store
 apps/tauri/src-tauri/binaries/
+apps/tauri/src-tauri/gen/

@@ -5,7 +5,6 @@
 //! tokens (`omt_...`) are stored exclusively inside the native OS Keychain (`keyring::Entry`),
 //! never written in plaintext to disk.
 
-use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 const KEYCHAIN_SERVICE: &str = "dev.openmirasim.workbench";
 const MAX_PROFILES: usize = 16;
 const MAX_PROFILE_NAME_CHARS: usize = 80;
@@ -205,32 +205,111 @@ pub fn remove_profile(path: &Path, profile_id: &str) -> Result<Vec<ServerProfile
 
 pub fn save_token_in_keychain(profile_id: &str, token: &str) -> Result<(), String> {
     let id = validate_profile_id(profile_id)?;
-    let entry = Entry::new(KEYCHAIN_SERVICE, id)
-        .map_err(|e| format!("open OS keychain entry failed: {e}"))?;
-    entry
-        .set_password(token.trim())
-        .map_err(|e| format!("save token in OS keychain failed: {e}"))
+    secret_store::save(id, token.trim())
 }
 
 pub fn load_token_from_keychain(profile_id: &str) -> Result<Option<String>, String> {
     let id = validate_profile_id(profile_id)?;
-    let entry = Entry::new(KEYCHAIN_SERVICE, id)
-        .map_err(|e| format!("open OS keychain entry failed: {e}"))?;
-    match entry.get_password() {
-        Ok(pw) => Ok(Some(pw)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("read token from OS keychain failed: {e}")),
-    }
+    secret_store::load(id)
 }
 
 pub fn delete_token_from_keychain(profile_id: &str) -> Result<(), String> {
     let id = validate_profile_id(profile_id)?;
-    let entry = Entry::new(KEYCHAIN_SERVICE, id)
-        .map_err(|e| format!("open OS keychain entry failed: {e}"))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("delete token from OS keychain failed: {e}")),
+    secret_store::delete(id)
+}
+
+/// Desktops keep device tokens in the OS keychain.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod secret_store {
+    use super::KEYCHAIN_SERVICE;
+    use keyring::Entry;
+
+    fn entry(id: &str) -> Result<Entry, String> {
+        Entry::new(KEYCHAIN_SERVICE, id).map_err(|e| format!("open OS keychain entry failed: {e}"))
     }
+
+    pub fn save(id: &str, token: &str) -> Result<(), String> {
+        entry(id)?
+            .set_password(token)
+            .map_err(|e| format!("save token in OS keychain failed: {e}"))
+    }
+
+    pub fn load(id: &str) -> Result<Option<String>, String> {
+        match entry(id)?.get_password() {
+            Ok(pw) => Ok(Some(pw)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("load token from OS keychain failed: {e}")),
+        }
+    }
+
+    pub fn delete(id: &str) -> Result<(), String> {
+        match entry(id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(format!("delete token from OS keychain failed: {e}")),
+        }
+    }
+}
+
+/// Phones have no keychain crate: tokens go in the app's private storage, which only
+/// this app can read (Android's per-app sandbox), one `0600` file per profile.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod secret_store {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    /// Set once at startup to `<app data>/tokens`.
+    pub fn set_dir(dir: PathBuf) {
+        let _ = DIR.set(dir);
+    }
+
+    fn path(id: &str) -> Result<PathBuf, String> {
+        let dir = DIR.get().ok_or("token storage is not ready")?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("create token dir failed: {e}"))?;
+        Ok(dir.join(id))
+    }
+
+    pub fn save(id: &str, token: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        let p = path(id)?;
+        let tmp = p.with_extension("tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("save token failed: {e}"))?;
+        f.write_all(token.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("save token failed: {e}"))?;
+        std::fs::rename(&tmp, &p).map_err(|e| format!("save token failed: {e}"))
+    }
+
+    pub fn load(id: &str) -> Result<Option<String>, String> {
+        match std::fs::read_to_string(path(id)?) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("load token failed: {e}")),
+        }
+    }
+
+    pub fn delete(id: &str) -> Result<(), String> {
+        match std::fs::remove_file(path(id)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("delete token failed: {e}")),
+        }
+    }
+}
+
+/// Where phone builds keep tokens; a no-op on desktops (the keychain needs no path).
+pub fn init_secret_store(_app_data: &std::path::Path) {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    secret_store::set_dir(_app_data.join("tokens"));
 }
 
 #[cfg(test)]
