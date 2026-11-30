@@ -2,6 +2,7 @@ import {
   AlertCircle,
   BookmarkPlus,
   KeyRound,
+  Laptop,
   Moon,
   Play,
   Server,
@@ -14,10 +15,12 @@ import {
   deleteServerProfile,
   isTauriDesktop,
   listServerProfiles,
+  LOCAL_PROFILE_ID,
   loadProfileTokenFromKeychain,
   normalizeServerUrl,
   saveProfileTokenToKeychain,
   saveServerProfile,
+  startLocalServer,
 } from "../desktop/tauriBridge";
 import type { ServerProfile } from "../protocol/types";
 import { hasJoinInProgress, JoinSpace } from "./JoinSpace";
@@ -51,6 +54,27 @@ export function ConnectView({
   const selectReqRef = useRef(0);
   const desktopMode = isTauriDesktop();
   const [joining, setJoining] = useState(hasJoinInProgress);
+  const [startingLocal, setStartingLocal] = useState(false);
+
+  const handleUseLocal = async () => {
+    setLocalError(null);
+    setStartingLocal(true);
+    try {
+      const { info, token: localToken } = await startLocalServer();
+      if (info.needsUpgrade) {
+        setLocalError(`本机服务端版本（API ${info.api}）与桌面端不一致，请更新 OpenMirasim`);
+        return;
+      }
+      setServerUrl(info.serverUrl);
+      setToken("");
+      await onConnectServer(info.serverUrl, localToken);
+      setProfiles(await listServerProfiles());
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "启动本机服务端失败");
+    } finally {
+      setStartingLocal(false);
+    }
+  };
 
   useEffect(() => {
     void listServerProfiles()
@@ -61,6 +85,11 @@ export function ConnectView({
   }, []);
 
   const handleSelectProfile = async (profile: ServerProfile) => {
+    // The local server's port changes between launches: start (or find) it instead.
+    if (profile.id === LOCAL_PROFILE_ID && desktopMode) {
+      await handleUseLocal();
+      return;
+    }
     const reqId = ++selectReqRef.current;
     setLocalError(null);
     setServerUrl(profile.serverUrl);
@@ -155,6 +184,21 @@ export function ConnectView({
           <button type="button" aria-pressed={!joining} onClick={() => setJoining(false)}>使用访问令牌</button>
           <button type="button" aria-pressed={joining} onClick={() => setJoining(true)}>使用邀请加入</button>
         </div>
+
+        {!joining && desktopMode && (
+          <div className="connect-actions" id="local-server-row">
+            <button
+              type="button"
+              id="use-local-server-btn"
+              className="btn btn-primary"
+              disabled={startingLocal || connecting}
+              onClick={() => void handleUseLocal()}
+            >
+              <Laptop size={15} />
+              <span>{startingLocal ? "正在启动本机服务端…" : "使用本机服务端"}</span>
+            </button>
+          </div>
+        )}
 
         {!joining && profiles.length > 0 && (
           <div className="profile-bar" id="server-profiles-bar">
