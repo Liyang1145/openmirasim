@@ -152,13 +152,13 @@ impl Db {
                 accumulate(members.entry(payer).or_default(), &group)?;
             }
             // Financial aggregates cover the whole authorized ledger. Individual receipts
-            // never include job identifiers.
+            // follow the session privacy rule and never include job identifiers.
             let mut receipts = tx.prepare(&format!(
                 "SELECT c.created_at, c.member_id, c.provider, c.model, c.state, c.reserved, c.charged, c.usage
                  FROM model_credit_calls c WHERE {period}
                    AND (?5 IS NULL OR (c.provider = ?5 AND c.model = ?6))
-                   -- Private sessions arrive with session sharing; ?7 is the viewer.
-                   AND ?7 IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM session_access a
+                                   WHERE a.session_id = c.session_id AND a.private = 1 AND a.owner_id <> ?7)
                  ORDER BY c.created_at DESC, c.id DESC LIMIT ?8"
             )).map_err(storage)?;
             let recent = receipts.query_map(params![
@@ -190,6 +190,7 @@ mod tests {
     use crate::auth::Auth;
     use om_core::auth::Role;
     use om_core::session::SessionConfig;
+    use om_core::session_sharing::ScopedSessionAccess;
 
     #[tokio::test]
     async fn usage_dashboard_scopes_history_and_filters_without_truncating_totals() {
@@ -230,8 +231,18 @@ mod tests {
             .create_session(space.clone(), cfg.clone(), None)
             .await
             .unwrap();
+        let policy = ScopedSessionAccess {
+            private: true,
+            shared: false,
+            requester_approvals_only: true,
+        };
         let (private, _) = db
-            .create_session(space.clone(), cfg.clone(), Some(member.member_id.clone()))
+            .create_session_with_access(
+                space.clone(),
+                cfg.clone(),
+                Some(member.member_id.clone()),
+                Some(policy),
+            )
             .await
             .unwrap();
         let (other_session, _) = db.create_session(other.clone(), cfg, None).await.unwrap();
@@ -298,7 +309,12 @@ mod tests {
             (2, 2, 2, 25)
         );
         let json = serde_json::to_string(&report).unwrap();
-        for secret in [&private_id[..], "secret-turn", "secret-outside-model"] {
+        for secret in [
+            &private_id[..],
+            "secret-turn",
+            "private-receipt",
+            "secret-outside-model",
+        ] {
             assert!(!json.contains(secret));
         }
         let beta = UsageFilter {
@@ -313,8 +329,7 @@ mod tests {
                 admin_beta.totals.charged,
                 admin_beta.recent.len()
             ),
-            // Includes the member's receipt; private sessions come with session sharing.
-            (2, 9, 3)
+            (2, 9, 2)
         );
         let mine = db
             .usage_report(member.clone(), filter.clone(), 0)

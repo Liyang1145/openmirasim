@@ -88,7 +88,7 @@ fn ensure_not_last_owner(conn: &Connection, member: &MemberRecord) -> CoreResult
     Ok(())
 }
 
-fn insert_member(
+pub(super) fn insert_member(
     conn: &Connection,
     space_id: &SpaceId,
     display_name: &str,
@@ -128,7 +128,7 @@ fn insert_member(
     Ok(member)
 }
 
-fn insert_token(
+pub(super) fn insert_token(
     conn: &Connection,
     member: &MemberRecord,
     token_hash: &str,

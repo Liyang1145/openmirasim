@@ -36,7 +36,9 @@ pub mod queue;
 pub mod sandbox;
 pub mod schedule;
 pub mod session;
+pub mod session_sharing;
 pub mod subscription_pool;
+pub mod team_invites;
 pub mod usage_dashboard;
 pub mod workspace;
 
