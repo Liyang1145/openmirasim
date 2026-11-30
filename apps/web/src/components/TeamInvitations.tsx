@@ -1,5 +1,6 @@
 import { Check, Copy, Link2, RefreshCw, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { withInvite } from "../desktop/tauriBridge";
 import { type TeamClient, type TeamInvites } from "../protocol/teamClient";
 import { roleCanManage, type Role } from "../protocol/types";
 
@@ -15,7 +16,8 @@ export function TeamInvitations({ api, serverUrl, role, revision }: {
   const [hours, setHours] = useState(168);
   const [uses, setUses] = useState(1);
   const [approve, setApprove] = useState(true);
-  const [fresh, setFresh] = useState<{ invite: string; link: string } | null>(null);
+  const [fresh, setFresh] = useState<{ invite: string; link: string; pair: string | null } | null>(null);
+  const [pairCopied, setPairCopied] = useState(false);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -42,8 +44,12 @@ export function TeamInvitations({ api, serverUrl, role, revision }: {
       const link = new URL(serverUrl);
       link.search = "";
       link.hash = new URLSearchParams({ join: item.code }).toString();
-      setFresh({ invite: item.invite.id, link: link.href });
+      // Through a gateway the server has no address of its own to link to: hand out its
+      // connection code with the invite inside instead.
+      const pair = await api.connectCode().then(r => withInvite(r.code, item.code)).catch(() => null);
+      setFresh({ invite: item.invite.id, link: link.href, pair });
       setCopied(false);
+      setPairCopied(false);
     });
   }
   return <div className="team-settings" id="team-invitations">
@@ -67,6 +73,13 @@ export function TeamInvitations({ api, serverUrl, role, revision }: {
           try { await navigator.clipboard.writeText(fresh.link); setCopied(true); }
           catch { setError("浏览器无法访问剪贴板，请选中链接后复制。"); }
         }}>{copied ? <Check size={14} /> : <Copy size={14} />}{copied ? "已复制" : "复制链接"}</button>
+        {fresh.pair && <>
+          <label>连接码邀请（经网关，在桌面端粘贴）<input aria-label="连接码邀请" id="invite-pair-code" className="input input-mono" readOnly value={fresh.pair} onFocus={e => e.target.select()} /></label>
+          <button className="btn btn-sm" onClick={async () => {
+            try { await navigator.clipboard.writeText(fresh.pair ?? ""); setPairCopied(true); }
+            catch { setError("浏览器无法访问剪贴板，请选中连接码后复制。"); }
+          }}>{pairCopied ? <Check size={14} /> : <Copy size={14} />}{pairCopied ? "已复制" : "复制连接码"}</button>
+        </>}
         <small>离开此页后，完整链接将不再显示。</small>
       </div>}
     </section>

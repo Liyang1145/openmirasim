@@ -35,6 +35,41 @@ export function isConnectCode(raw: string): boolean {
   return raw.trim().startsWith(CONNECT_CODE_PREFIX);
 }
 
+function b64urlDecode(text: string): string {
+  const b64 = text.replace(/-/g, "+").replace(/_/g, "/");
+  return atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+}
+
+function b64urlEncode(text: string): string {
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * Splits a connection code into the code a profile keeps (no invite) and the team invite
+ * riding along, if any. Throws on a damaged code.
+ */
+export function splitConnectCode(raw: string): { base: string; invite: string | null } {
+  const trimmed = raw.trim();
+  if (!isConnectCode(trimmed)) throw new Error("不是连接码");
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(b64urlDecode(trimmed.slice(CONNECT_CODE_PREFIX.length))) as Record<string, unknown>;
+  } catch {
+    throw new Error("连接码已损坏");
+  }
+  const invite = typeof body.inv === "string" && body.inv ? body.inv : null;
+  delete body.inv;
+  return { base: CONNECT_CODE_PREFIX + b64urlEncode(JSON.stringify(body)), invite };
+}
+
+/** A connection code that also carries a team invite: one paste reaches the server and joins it. */
+export function withInvite(code: string, invite: string): string {
+  const { base } = splitConnectCode(code);
+  const body = JSON.parse(b64urlDecode(base.slice(CONNECT_CODE_PREFIX.length))) as Record<string, unknown>;
+  body.inv = invite;
+  return CONNECT_CODE_PREFIX + b64urlEncode(JSON.stringify(body));
+}
+
 /**
  * Opens (or reuses) the desktop shell's local tunnel to the server a gateway connection
  * code names and returns its local URL. Browsers cannot run the tunnel's inner
@@ -45,7 +80,8 @@ export async function openGateway(code: string): Promise<string> {
   if (!tauri) {
     throw new Error("连接码需要在桌面端使用；浏览器可先在本机运行 `om tunnel <连接码>` 再填写它给出的地址");
   }
-  return await tauri.invoke<string>("open_gateway", { code: code.trim() });
+  // The tunnel only needs where the server is; an invite never leaves this machine here.
+  return await tauri.invoke<string>("open_gateway", { code: splitConnectCode(code).base });
 }
 
 export function normalizeServerUrl(raw: string): string {

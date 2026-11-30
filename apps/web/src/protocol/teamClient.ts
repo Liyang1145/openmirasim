@@ -80,6 +80,11 @@ export class TeamClient {
   setCoordinator(coordinator_id: string | null) {
     return this.request<TeamOverview>("/team/mira/settings", json("PUT", { coordinator_id }));
   }
+  /** This server's gateway connection code; fails when it has no gateway. */
+  connectCode(signal?: AbortSignal) {
+    return this.request<{ code: string }>("/connect-code", { signal });
+  }
+
   invites(signal?: AbortSignal) {
     return this.request<TeamInvites>("/team/invites", { signal });
   }
