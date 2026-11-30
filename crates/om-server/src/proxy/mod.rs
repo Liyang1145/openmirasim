@@ -1169,6 +1169,9 @@ impl KeyProxy {
     }
 }
 
+/// How long a kept conversation's account gets before it is asked again.
+const KEPT_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
 /// Sends `t` through the pool, moving to the next account on a rate limit, a key
 /// rejection or a transport error, as long as nothing has reached the client yet.
 async fn forward_pooled(
@@ -1187,8 +1190,12 @@ async fn forward_pooled(
     // A transport error may hit after the model already ran, so such a request is
     // never released as rejected.
     let mut maybe_ran = false;
-    for _ in 0..max_attempts {
-        let lease = match router.acquire(pool_id, &grant.session_id, &excluded) {
+    // Whether the agent is sending tool results back, for the pool's session affinity.
+    let ask = pool::Ask {
+        continues_turn: failover::continues_turn(&t.body),
+    };
+    'accounts: for _ in 0..max_attempts {
+        let lease = match router.acquire_for(pool_id, &grant.session_id, ask, &excluded) {
             Ok(l) => l,
             Err(e) => {
                 if let Some((reply, lease)) = last {
@@ -1235,58 +1242,90 @@ async fn forward_pooled(
         };
         let mut headers = t.headers.clone();
         set_key(&mut headers, t.provider.config.kind, key);
-        let sent = client
-            .request(t.method.clone(), url)
-            .headers(headers)
-            .body(t.body.clone())
-            .send()
-            .await;
-        let resp = match sent {
-            Ok(r) => r,
-            Err(e) => {
-                grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
+        // A conversation kept on this account by its affinity is asked once more after
+        // a passing failure (an overload, a plain 5xx) before it moves, so its prompt
+        // cache is not thrown away for a blip.
+        let mut kept_retry = lease.kept && !lease.strict;
+        let reply = loop {
+            let sent = client
+                .request(t.method.clone(), url.clone())
+                .headers(headers.clone())
+                .body(t.body.clone())
+                .send()
+                .await;
+            let resp = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        session = %grant.session_id,
+                        provider = %t.provider_id,
+                        account = %lease.account_id,
+                        error = %e.without_url(),
+                        "pooled upstream request failed"
+                    );
+                    router.report(&lease, Outcome::transport());
+                    maybe_ran = true;
+                    if lease.strict {
+                        drop(charge);
+                        return error(StatusCode::BAD_GATEWAY, "upstream request failed");
+                    }
+                    continue 'accounts;
+                }
+            };
+            let status = resp.status().as_u16();
+            let mut reply = credit_meter::UpstreamReply::from(resp);
+            let html = (200..300).contains(&status)
+                && reply
+                    .headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"));
+            // Error bodies are small and say why (out of credit, a quota, when it
+            // resets); they are read before anything reaches the client, so a failover
+            // stays unseen.
+            let body = if status >= 400 || html {
+                peek_body(&mut reply, failover::ERROR_BODY_LIMIT).await
+            } else {
+                bytes::Bytes::new()
+            };
+            let outcome = Outcome::classify(status, &reply.headers, &body);
+            if kept_retry
+                && matches!(
+                    outcome,
+                    Outcome::Failed {
+                        failure: failover::Failure::Server | failover::Failure::Overloaded,
+                        ..
+                    }
+                )
+            {
+                kept_retry = false;
+                tracing::info!(
+                    session = %grant.session_id,
+                    account = %lease.account_id,
+                    status,
+                    "kept conversation's account failed briefly; asking it once more"
+                );
+                tokio::time::sleep(KEPT_RETRY_PAUSE).await;
+                continue;
+            }
+            // Strict affinity never moves a conversation: the failure goes to the agent.
+            let retry = outcome.retry_elsewhere() && !lease.strict;
+            if retry {
+                tracing::info!(
                     session = %grant.session_id,
                     provider = %t.provider_id,
                     account = %lease.account_id,
-                    error = %e.without_url(),
-                    "pooled upstream request failed"
+                    status,
+                    "pooled upstream failed; trying the next account"
                 );
-                router.report(&lease, Outcome::transport());
-                maybe_ran = true;
-                continue;
             }
+            router.report(&lease, outcome);
+            if !retry {
+                return stream_back(reply, (guard, lease), charge).await;
+            }
+            break reply;
         };
-        let status = resp.status().as_u16();
-        let mut reply = credit_meter::UpstreamReply::from(resp);
-        let html = (200..300).contains(&status)
-            && reply
-                .headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"));
-        // Error bodies are small and say why (out of credit, a quota, when it resets);
-        // they are read before anything reaches the client, so a failover stays unseen.
-        let body = if status >= 400 || html {
-            peek_body(&mut reply, failover::ERROR_BODY_LIMIT).await
-        } else {
-            bytes::Bytes::new()
-        };
-        let outcome = Outcome::classify(status, &reply.headers, &body);
-        let retry = outcome.retry_elsewhere();
-        if retry {
-            tracing::info!(
-                session = %grant.session_id,
-                provider = %t.provider_id,
-                account = %lease.account_id,
-                status,
-                "pooled upstream failed; trying the next account"
-            );
-        }
-        router.report(&lease, outcome);
-        if !retry {
-            return stream_back(reply, (guard, lease), charge).await;
-        }
         grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
         // Keep the latest failure to pass through if no account is left.
         last = Some((reply, lease));

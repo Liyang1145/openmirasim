@@ -2,11 +2,12 @@
 import type { PoolId } from "./PoolId";
 import type { PoolStrategy } from "./PoolStrategy";
 import type { RateLimitPlacement } from "./RateLimitPlacement";
+import type { SessionAffinity } from "./SessionAffinity";
 
 /**
  * `PATCH /pools/{id}`: only the fields present change.
  */
-export type UpdatePoolRequest = { name?: string, strategy?: PoolStrategy, drain_threshold_pct?: number, sticky_ttl_secs?: number, rate_limit_placement?: RateLimitPlacement, fallback_pool_id?: PoolId, 
+export type UpdatePoolRequest = { name?: string, strategy?: PoolStrategy, drain_threshold_pct?: number, sticky_ttl_secs?: number, rate_limit_placement?: RateLimitPlacement, session_affinity?: SessionAffinity, fallback_pool_id?: PoolId, 
 /**
  * Removes the fallback (wins over `fallback_pool_id`).
  */

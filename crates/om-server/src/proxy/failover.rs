@@ -433,6 +433,41 @@ pub fn reset_in_body(body: &[u8], now: i64) -> Option<i64> {
     None
 }
 
+/// Whether a model request carries the agent's tool results back, so it belongs to the
+/// turn already under way rather than starting one: Anthropic Messages' last user
+/// message holds a `tool_result`, Chat's last message is a `tool` one, or Responses'
+/// last input item is a call's output.
+pub fn continues_turn(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    if let Some(last) = v
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|m| m.last())
+    {
+        let role = last.get("role").and_then(serde_json::Value::as_str);
+        if role == Some("tool") || role == Some("function") {
+            return true;
+        }
+        return role == Some("user")
+            && last
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|parts| {
+                    parts.iter().any(|p| {
+                        p.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+                    })
+                });
+    }
+    v.get("input")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|items| items.last())
+        .and_then(|item| item.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t.ends_with("_call_output"))
+}
+
 /// Milliseconds since the epoch for a UTC civil date and time.
 fn unix_ms(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
@@ -561,6 +596,24 @@ mod tests {
         );
         assert_eq!(reset_in_body(b"nothing here", now), None);
         assert_eq!(unix_ms(1970, 1, 1, 0, 0, 0), Some(0));
+    }
+
+    #[test]
+    fn tells_tool_rounds_from_new_turns() {
+        assert!(continues_turn(
+            br#"{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"x"}]}]}"#
+        ));
+        assert!(!continues_turn(
+            br#"{"messages":[{"role":"user","content":[{"type":"text","text":"next"}]}]}"#
+        ));
+        assert!(continues_turn(
+            br#"{"messages":[{"role":"user","content":"a"},{"role":"tool","content":"b"}]}"#
+        ));
+        assert!(continues_turn(
+            br#"{"input":[{"type":"message"},{"type":"function_call_output","call_id":"c"}]}"#
+        ));
+        assert!(!continues_turn(br#"{"input":"just text"}"#));
+        assert!(!continues_turn(b"not json"));
     }
 
     #[test]

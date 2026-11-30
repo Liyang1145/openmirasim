@@ -66,6 +66,29 @@ pub enum RateLimitPlacement {
     ToBack,
 }
 
+/// Whether a conversation stays on the account that answered it (prompt caches are
+/// per account, so moving one re-reads its whole history uncached).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionAffinity {
+    /// Within a turn (the agent sending tool results back) it always stays; across
+    /// turns it stays while its cache is likely still warm (answered in the last five
+    /// minutes).
+    #[default]
+    Auto,
+    /// The whole session stays, for `sticky_ttl_secs` after its last answer, as long as
+    /// that account can answer.
+    Session,
+    /// Only the agent's tool rounds stay; each new user message is routed afresh.
+    Turn,
+    /// Every request is routed afresh.
+    Off,
+    /// Never moves, even when its account is rate-limited or out of quota: the error
+    /// goes to the agent. New sessions are routed as usual.
+    Strict,
+}
+
 /// What kind of upstream credential an account holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +153,9 @@ pub struct SubscriptionPool {
     /// Where a rate-limited account goes once its rest is over.
     #[serde(default)]
     pub rate_limit_placement: RateLimitPlacement,
+    /// Whether a conversation stays on the account that answered it.
+    #[serde(default)]
+    pub session_affinity: SessionAffinity,
     /// Pool (same space and provider) used once every account here is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -225,6 +251,9 @@ pub struct CreatePoolRequest {
     pub rate_limit_placement: Option<RateLimitPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub session_affinity: Option<SessionAffinity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub fallback_pool_id: Option<PoolId>,
     /// Make it the space's default pool for `provider`. The first pool for a provider
     /// becomes the default regardless.
@@ -252,6 +281,9 @@ pub struct UpdatePoolRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub rate_limit_placement: Option<RateLimitPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_affinity: Option<SessionAffinity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fallback_pool_id: Option<PoolId>,
