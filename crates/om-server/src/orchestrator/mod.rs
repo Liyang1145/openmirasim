@@ -13,12 +13,14 @@
 //!   `send_prompt` (W2-3) queues it, puts it next, or steers the running turn.
 
 mod actor;
+mod branches;
 mod hub;
 
 pub use hub::Subscription;
 
 use crate::approval::ApprovalPolicy;
 use crate::db::Db;
+use crate::db::session_branches::{SessionOrigin, SessionSetup};
 pub use crate::harness::HarnessRegistry;
 use crate::proxy::{KeyProxy, ProxyEnvSandbox, SessionGrant};
 use crate::sandbox::ScopedSandbox;
@@ -462,7 +464,7 @@ impl Orchestrator {
                 shared: false,
                 requester_approvals_only: true,
             }),
-            Some(grant.share.id),
+            Some(SessionOrigin::Guest(grant.share.id)),
         )
         .await
     }
@@ -484,14 +486,20 @@ impl Orchestrator {
         mut config: SessionConfig,
         created_by: Option<MemberId>,
         access: Option<ScopedSessionAccess>,
-        guest_share: Option<String>,
+        origin: Option<SessionOrigin>,
     ) -> CoreResult<SessionSummary> {
-        let guest = guest_share.is_some();
         let harness = self.harness_for(&config.harness_id, &space_id)?;
         self.sandbox_for(config.sandbox)?;
         // Sandboxed sessions never run in a caller-chosen host directory: they get a
         // worktree of their workspace, or a private scratch dir.
-        let needs_tree = config.workspace_id.is_some() || config.sandbox == SandboxMode::Bwrap;
+        let branch = matches!(&origin, Some(SessionOrigin::Branch(_)));
+        let guest = matches!(&origin, Some(SessionOrigin::Guest(_)));
+        let base = match &origin {
+            Some(SessionOrigin::Branch(seed)) => seed.base_commit.as_deref(),
+            _ => None,
+        };
+        let needs_tree =
+            branch || config.workspace_id.is_some() || config.sandbox == SandboxMode::Bwrap;
         let prepared = if needs_tree {
             let mgr = self.workspace_manager()?;
             if let Some(ws_id) = &config.workspace_id {
@@ -501,7 +509,7 @@ impl Orchestrator {
                 }
             }
             let p = mgr
-                .prepare(config.workspace_id.as_ref(), None, created_by.as_ref())
+                .prepare(config.workspace_id.as_ref(), base, created_by.as_ref())
                 .await?;
             config.cwd = p.cwd().to_string();
             Some(p)
@@ -515,7 +523,10 @@ impl Orchestrator {
                 config.clone(),
                 created_by.clone(),
                 access,
-                guest_share,
+                Some(SessionSetup {
+                    origin,
+                    worktree: prepared.as_ref().map(|p| p.stored.clone()),
+                }),
             )
             .await;
         let (summary, event) = match created {
@@ -527,29 +538,6 @@ impl Orchestrator {
                 return Err(e);
             }
         };
-        if let (Some(p), Some(mgr)) = (prepared, &self.workspaces)
-            && let Err(e) = mgr.attach(&summary.id, p).await
-        {
-            let _ = self
-                .db
-                .append_events(
-                    &summary.id,
-                    vec![
-                        EventPayload::Error {
-                            message: format!("failed to attach worktree: {e}"),
-                        },
-                        EventPayload::StatusChanged {
-                            from: SessionStatus::Starting,
-                            to: SessionStatus::Failed,
-                        },
-                    ],
-                )
-                .await;
-            if guest {
-                self.db.release_agent_share_slot(&summary.id).await?;
-            }
-            return Err(e);
-        }
         self.hub.publish(std::slice::from_ref(&event));
         let reservation = match self.reserve(&summary.id) {
             Ok(reservation) => reservation,

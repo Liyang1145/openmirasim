@@ -10,7 +10,7 @@ use crate::db::{ApprovalOutcome, ApprovalRule, Db, StoredApproval};
 use crate::proxy::CreditTurn;
 use futures::StreamExt;
 use om_core::approval::{ApprovalDecision, ApprovalRecord, ApprovalStatus};
-use om_core::content::Prompt;
+use om_core::content::{ContentBlock, Prompt};
 use om_core::event::{EventPayload, SessionEvent, ToolKind};
 use om_core::harness::HarnessCapabilities;
 use om_core::harness::{Harness, HarnessEvent, HarnessSession, StartContext};
@@ -82,7 +82,6 @@ pub(crate) struct ActorSpec {
     pub harness: Arc<dyn Harness>,
     pub sandbox: Arc<dyn Sandbox>,
     pub policy: ApprovalPolicy,
-    /// The session has an access policy, so every acting member is checked against it.
     pub scoped: bool,
 }
 
@@ -92,10 +91,11 @@ struct Actor {
     id: SessionId,
     status: SessionStatus,
     turn: Option<TurnId>,
-    /// Who the proxy bills a metered model call to while a turn runs.
     credit_turn: Option<CreditTurn>,
     pending: HashSet<ApprovalId>,
     session: Option<Box<dyn HarnessSession>>,
+    recorded_branch: bool,
+    branch_prefix: Option<ContentBlock>,
     config: SessionConfig,
     policy: ApprovalPolicy,
     scoped: bool,
@@ -194,13 +194,27 @@ impl Actor {
             .session
             .as_ref()
             .ok_or_else(|| CoreError::Harness("harness not started".into()))?;
+        let mut outgoing = prompt.clone();
+        let prefix = if self.branch_prefix.is_none()
+            && self.recorded_branch
+            && session.needs_history_replay()
+        {
+            self.db
+                .branch_startup(self.id.clone(), false)
+                .await?
+                .and_then(|startup| startup.prefix)
+        } else {
+            self.branch_prefix.clone()
+        };
+        if let Some(history) = prefix {
+            outgoing.content.insert(0, history);
+        }
         let turn_id = TurnId::new();
         // Some harnesses call the model before their prompt operation returns.
         if let Some(credit_turn) = &self.credit_turn {
             credit_turn.begin(member.as_ref(), &turn_id);
         }
-        // Ask the harness first so a refused prompt leaves no trace in the stream.
-        if let Err(err) = session.prompt(prompt.clone()).await {
+        if let Err(err) = session.prompt(outgoing).await {
             self.clear_credit_turn();
             return Err(err);
         }
@@ -221,7 +235,53 @@ impl Actor {
         });
         payloads.extend(self.status_change(SessionStatus::Running));
         self.append(payloads).await?;
+        self.branch_prefix = None;
         Ok(turn_id)
+    }
+
+    async fn start_branch(
+        &mut self,
+        owner: Option<MemberId>,
+        native_resume: bool,
+    ) -> CoreResult<()> {
+        if !self.scoped {
+            return Ok(());
+        }
+        let Some(start) = self
+            .db
+            .branch_startup(self.id.clone(), native_resume)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.recorded_branch = true;
+        self.branch_prefix = start.prefix;
+        if start.uncertain {
+            self.append(vec![EventPayload::Error {
+                message:
+                    "上一次分支首轮的投递结果未能确认。可核对记录后手动发送，系统已暂停自动重试。"
+                        .into(),
+            }])
+            .await?;
+        } else if let Some(prompt) = start.first_prompt
+            && self.db.claim_branch_prompt(self.id.clone()).await?
+        {
+            self.on_prompt(owner, prompt).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_controller(&self, member: Option<&MemberId>) -> CoreResult<()> {
+        if self.scoped {
+            self.db.require_scoped_actor(&self.id, member).await?;
+        }
+        Ok(())
+    }
+
+    fn clear_credit_turn(&self) {
+        if let Some(credit_turn) = &self.credit_turn {
+            credit_turn.clear();
+        }
     }
 
     async fn set_paused(&mut self, paused: bool) {
@@ -375,8 +435,6 @@ impl Actor {
     ) -> CoreResult<SubmitOutcome> {
         let turn_id = self.turn.clone().expect("steer requires a running turn");
         self.check_controller(member.as_ref()).await?;
-        // A native steer would bill the steering member's prompt to the turn's payer,
-        // so another member's steer goes through cancel-and-rerun instead.
         if self.capabilities.steer
             && self
                 .credit_turn
@@ -719,19 +777,6 @@ impl Actor {
         }
     }
 
-    async fn check_controller(&self, member: Option<&MemberId>) -> CoreResult<()> {
-        if self.scoped {
-            self.db.require_scoped_actor(&self.id, member).await?;
-        }
-        Ok(())
-    }
-
-    fn clear_credit_turn(&self) {
-        if let Some(credit_turn) = &self.credit_turn {
-            credit_turn.clear();
-        }
-    }
-
     async fn on_close(&mut self) -> CoreResult<()> {
         self.clear_credit_turn();
         if self.turn.is_some()
@@ -915,6 +960,8 @@ pub(crate) async fn run(
         credit_turn,
         pending: HashSet::new(),
         session: None,
+        recorded_branch: false,
+        branch_prefix: None,
         config: spec.config.clone(),
         policy: spec.policy.clone(),
         scoped: spec.scoped,
@@ -1070,6 +1117,25 @@ pub(crate) async fn run(
             return;
         }
     };
+    if let Err(e) = actor
+        .start_branch(spec.created_by, spec.resume_native_session_id.is_some())
+        .await
+    {
+        if let Some(session) = actor.session.take() {
+            let _ = session.shutdown().await;
+        }
+        actor
+            .on_harness_gone(Some(format!("启动分支的首轮失败：{e}")))
+            .await;
+        commands.close();
+        for cmd in buffered {
+            reject(cmd, CoreError::Harness("branch startup failed".into()));
+        }
+        while let Some(cmd) = commands.recv().await {
+            reject(cmd, CoreError::Harness("branch startup failed".into()));
+        }
+        return;
+    }
     for cmd in buffered {
         if handle_command(&mut actor, cmd).await {
             if let Some(s) = actor.session.take() {
