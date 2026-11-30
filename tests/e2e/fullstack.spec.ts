@@ -90,8 +90,10 @@ async function stopServer(child: ChildProcess): Promise<void> {
 test("automation, attention inbox and conversation branches use the live gateway", async ({ browser }) => {
   test.setTimeout(90_000);
   const external = process.env.OM_WORKFLOW_E2E_URL;
-  const dataDir = external ? null : fs.mkdtempSync(path.join(os.tmpdir(), "om-workflow-e2e-"));
-  const repo = dataDir ? path.join(dataDir, "repo") : process.env.OM_WORKFLOW_E2E_REPO;
+  // The server refuses a repository inside its own data directory, so keep them siblings.
+  const rootTmp = external ? null : fs.mkdtempSync(path.join(os.tmpdir(), "om-workflow-e2e-"));
+  const dataDir = rootTmp ? path.join(rootTmp, "data") : null;
+  const repo = rootTmp ? path.join(rootTmp, "repo") : process.env.OM_WORKFLOW_E2E_REPO;
   if (!repo) throw new Error("Set OM_WORKFLOW_E2E_REPO to a temporary Git repository on the test server.");
   const port = external ? 0 : await findFreePort();
   const url = external ?? "http://127.0.0.1:" + port;
@@ -100,6 +102,7 @@ test("automation, attention inbox and conversation branches use the live gateway
   let server: ChildProcess | null = null;
   try {
     if (dataDir) {
+      fs.mkdirSync(dataDir);
       fs.mkdirSync(repo);
       const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
       git("init", "-q", "-b", "main");
@@ -257,8 +260,8 @@ test("automation, attention inbox and conversation branches use the live gateway
   } finally {
     await context.close();
     if (server) await stopServer(server);
-    if (dataDir) {
-      const resolved = path.resolve(dataDir);
+    if (rootTmp) {
+      const resolved = path.resolve(rootTmp);
       if (path.dirname(resolved) === path.resolve(os.tmpdir()) && path.basename(resolved).startsWith("om-workflow-e2e-")) {
         fs.rmSync(resolved, { recursive: true, force: true });
       }
@@ -475,9 +478,11 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       });
       await expect(thirdAssistant).toContainText("mock echo: 重启恢复后的新回合");
 
-      // Ignore the intentional 401 console error from the wrong-token login check
+      // Ignore the intentional 401 from the wrong-token login check, and background
+      // polls that hit the server while it was deliberately stopped for the restart.
       const unexpectedErrors = consoleErrors.filter(
-        (e) => !e.includes("status of 401")
+        (e) =>
+          !e.includes("status of 401") && !e.includes("net::ERR_CONNECTION_REFUSED")
       );
       expect(unexpectedErrors).toEqual([]);
     } finally {

@@ -16,6 +16,9 @@ mod actor;
 mod branches;
 mod hub;
 
+/// How many times `close_session` waits for an exiting actor to release its slot.
+const CLOSE_RETRIES: u32 = 200;
+
 pub use hub::Subscription;
 
 use crate::approval::ApprovalPolicy;
@@ -803,23 +806,31 @@ impl Orchestrator {
             // Actor exited concurrently (e.g., agent crashed to Failed): fall through to
             // close the non-live session cleanly.
         }
-        // Hold the slot so the session cannot be resumed while it is being closed.
-        let _reservation = match self.reserve(id) {
-            Ok(r) => r,
-            Err(_) => {
-                if let Some(tx) = self.live_sender(id) {
-                    let (reply, rx) = oneshot::channel();
-                    if tx.send(Command::Close { reply }).await.is_ok()
-                        && let Ok(res) = rx.await
-                    {
-                        return res;
+        // Hold the slot so the session cannot be resumed while it is being closed. An
+        // actor that is exiting still holds it for a moment, so retry briefly.
+        let mut attempts = 0;
+        let _reservation = loop {
+            match self.reserve(id) {
+                Ok(r) => break r,
+                Err(_) => {
+                    if let Some(tx) = self.live_sender(id) {
+                        let (reply, rx) = oneshot::channel();
+                        if tx.send(Command::Close { reply }).await.is_ok()
+                            && let Ok(res) = rx.await
+                        {
+                            return res;
+                        }
                     }
+                    attempts += 1;
+                    if attempts >= CLOSE_RETRIES {
+                        let s = self.db.get_session(id).await?;
+                        return Err(CoreError::InvalidTransition {
+                            from: s.status,
+                            to: SessionStatus::Closed,
+                        });
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                let s = self.db.get_session(id).await?;
-                return Err(CoreError::InvalidTransition {
-                    from: s.status,
-                    to: SessionStatus::Closed,
-                });
             }
         };
         let s = self.db.get_session(id).await?;
