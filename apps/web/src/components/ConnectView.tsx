@@ -13,8 +13,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   computeProfileId,
   deleteServerProfile,
+  errorText,
   isConnectCode,
   isTauriDesktop,
+  isTauriMobile,
   splitConnectCode,
   listServerProfiles,
   openGateway,
@@ -56,6 +58,7 @@ export function ConnectView({
   const [localError, setLocalError] = useState<string | null>(null);
   const selectReqRef = useRef(0);
   const desktopMode = isTauriDesktop();
+  const mobileApp = isTauriMobile();
   const [joining, setJoining] = useState(hasJoinInProgress);
   const [startingLocal, setStartingLocal] = useState(false);
   // A pasted connection code with an invite inside goes to the join form.
@@ -75,7 +78,7 @@ export function ConnectView({
       await onConnectServer(info.serverUrl, localToken);
       setProfiles(await listServerProfiles());
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "启动本机服务端失败");
+      setLocalError(errorText(err, "启动本机服务端失败"));
     } finally {
       setStartingLocal(false);
     }
@@ -85,7 +88,7 @@ export function ConnectView({
     void listServerProfiles()
       .then(setProfiles)
       .catch((err) => {
-        setLocalError(err instanceof Error ? err.message : "读取服务器配置失败");
+        setLocalError(errorText(err, "读取服务器配置失败"));
       });
   }, []);
 
@@ -124,7 +127,7 @@ export function ConnectView({
         await saveProfileTokenToKeychain(id, token.trim());
       }
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "保存服务器配置失败");
+      setLocalError(errorText(err, "保存服务器配置失败"));
     }
   };
 
@@ -134,7 +137,7 @@ export function ConnectView({
       const updated = await deleteServerProfile(profileId);
       setProfiles(updated);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "删除服务器配置失败");
+      setLocalError(errorText(err, "删除服务器配置失败"));
     }
   };
 
@@ -146,7 +149,7 @@ export function ConnectView({
     try {
       cleanUrl = normalizeServerUrl(serverUrl);
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "服务器地址无效");
+      setLocalError(errorText(err, "服务器地址无效"));
       return;
     }
     const cleanToken = token.trim();
@@ -161,13 +164,13 @@ export function ConnectView({
           return;
         }
       } catch (err) {
-        setLocalError(err instanceof Error ? err.message : String(err));
+        setLocalError(errorText(err, "连接失败"));
         return;
       }
       try {
         target = await openGateway(cleanUrl);
       } catch (err) {
-        setLocalError(err instanceof Error ? err.message : String(err));
+        setLocalError(errorText(err, "连接失败"));
         return;
       }
     }
@@ -189,7 +192,7 @@ export function ConnectView({
             <h1 id="connect-heading" className="connect-title">
               OpenMirasim
             </h1>
-            {desktopMode && <span className="chip ok">Desktop</span>}
+            {desktopMode && <span className="chip ok">{mobileApp ? "App" : "Desktop"}</span>}
           </div>
           <button
             type="button"
@@ -211,7 +214,7 @@ export function ConnectView({
           <button type="button" aria-pressed={joining} onClick={() => setJoining(true)}>使用邀请加入</button>
         </div>
 
-        {!joining && desktopMode && (
+        {!joining && desktopMode && !mobileApp && (
           <div className="connect-actions" id="local-server-row">
             <button
               type="button"

@@ -1,7 +1,7 @@
 import { ArrowRight, Check, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  computeProfileId, isConnectCode, isTauriDesktop, normalizeServerUrl, openGateway, saveProfileTokenToKeychain,
+  computeProfileId, errorText, isConnectCode, isTauriDesktop, normalizeServerUrl, openGateway, saveProfileTokenToKeychain,
   saveServerProfile, splitConnectCode,
 } from "../desktop/tauriBridge";
 import { HttpOpenMirasimClient } from "../protocol/httpClient";
@@ -118,7 +118,7 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
       }
       if (await onConnect(net, token)) clearJoin();
     } catch (err) {
-      if (!request.signal.aborted) setError(err instanceof Error ? err.message : "加入失败，请重试");
+      if (!request.signal.aborted) setError(errorText(err, "加入失败，请重试"));
     } finally {
       if (active.current === request) active.current = null;
       if (!request.signal.aborted) setBusy(false);

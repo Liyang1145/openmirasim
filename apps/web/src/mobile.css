@@ -252,6 +252,22 @@
     min-height: 36px;
   }
 
+  /* Sign-in screen: clear the status bar and the gesture bar. */
+  .connect-shell {
+    align-items: flex-start;
+    padding: calc(var(--sa-top) + 20px) calc(14px + var(--sa-right)) calc(var(--sa-bottom) + 20px)
+      calc(14px + var(--sa-left));
+  }
+
+  .connect-card {
+    border-radius: 28px;
+    padding: 22px 18px;
+  }
+
+  .connect-card .input {
+    font-size: 16px;
+  }
+
   /* Team workspace sits under the nav as well. */
   .team-workspace {
     background: transparent;

@@ -764,7 +764,10 @@ export function App() {
         ? saved.serverUrl
         : window.location.port === "5173"
           ? "http://127.0.0.1:4939"
-          : window.location.origin;
+          : isTauriDesktop()
+            // The shell's own origin (tauri.localhost) is not a server.
+            ? ""
+            : window.location.origin;
 
     return (
       <ConnectView
