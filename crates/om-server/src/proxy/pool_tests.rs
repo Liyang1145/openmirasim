@@ -800,3 +800,129 @@ async fn disabled_accounts_and_pools_take_no_traffic() {
     let (status, _, _) = fx.call(&s).await;
     assert_eq!(status, 503);
 }
+
+/// A metered request served through a pool reserves once, replays on the next account
+/// with the same reservation, and settles from the final answer only.
+#[tokio::test]
+async fn metered_requests_reserve_once_across_pool_failover() {
+    use om_core::credits::{AddCreditBatch, CreditCallState};
+    use om_core::ids::TurnId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("om.db")).unwrap();
+    let space = db.ensure_space("team").await.unwrap();
+    let (owner, token) = db
+        .bootstrap_owner(&space, "owner", "h-owner".into(), "t")
+        .await
+        .unwrap()
+        .unwrap();
+    let principal = om_core::auth::Principal {
+        member_id: owner.id.clone(),
+        space_id: space.clone(),
+        display_name: owner.display_name.clone(),
+        role: Role::Owner,
+        token_id: token.id.clone(),
+    };
+    db.add_credit_batch(
+        principal.clone(),
+        AddCreditBatch {
+            reference: "seed".into(),
+            units: 1_000,
+            expires_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (up_url, up) = upstream().await;
+    let cipher = CredentialCipher::from_hex(KEY_HEX).unwrap();
+    let router = PoolRouter::load(
+        db.clone(),
+        cipher,
+        PoolRouterConfig::default(),
+        ["anthropic".to_string()],
+    )
+    .await
+    .unwrap();
+    let rates: CreditRates = serde_json::from_value(serde_json::json!({
+        "anthropic": {"m": {"input_per_token": 1, "output_per_token": 1, "reserve": 10}}
+    }))
+    .unwrap();
+    let (proxy, _task) = KeyProxy::start_full(
+        ProxyConfig {
+            providers: vec![ProviderConfig::pooled(
+                "anthropic",
+                ProviderKind::Anthropic,
+                &up_url,
+            )],
+            use_system_proxy: false,
+            ..ProxyConfig::default()
+        },
+        "127.0.0.1:0".parse().unwrap(),
+        Some(router.clone()),
+        Some((db.clone(), rates)),
+    )
+    .await
+    .unwrap();
+    let d = router
+        .create_pool(&space, pool_req("team"), owner_auth(&owner))
+        .await
+        .unwrap();
+    for k in ["key-a", "key-b"] {
+        router
+            .add_account(&d.pool.id, add_req(k, k), owner_auth(&owner))
+            .await
+            .unwrap();
+    }
+    let config = om_core::session::SessionConfig {
+        harness_id: "mock".into(),
+        cwd: ".".into(),
+        workspace_id: None,
+        model: None,
+        sandbox: Default::default(),
+        title: None,
+    };
+    let (session, _) = db
+        .create_session(space.clone(), config, Some(owner.id.clone()))
+        .await
+        .unwrap();
+    let grant = proxy.grant_in_space(&session.id, &space).unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let call = || async {
+        http.post(format!("http://{}/p/anthropic/v1/messages", proxy.addr()))
+            .header("x-api-key", &grant.token)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"m","max_tokens":8}"#)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+
+    // No member turn: the shared line refuses before any upstream call.
+    assert_eq!(call().await, 403);
+    assert!(up.take_seen().is_empty());
+
+    proxy
+        .credit_turn(&grant)
+        .unwrap()
+        .begin(Some(&owner.id), &TurnId::new());
+    up.answer("key-a", 429, &[("retry-after", "30")]);
+    assert_eq!(call().await, 200);
+    assert_eq!(up.take_seen(), ["key-a", "key-b"]);
+    // Let the streamed body's settlement land.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = db.list_credit_calls(principal.clone(), 10).await.unwrap();
+    assert_eq!(calls.len(), 1, "one reservation for one request");
+    // The canned upstream body carries no usage, so the hold stays unverified.
+    assert_eq!(calls[0].state, CreditCallState::Unverified);
+    assert_eq!(calls[0].reserved, 10);
+
+    // Every account out: the last 429 passes through and the hold is released.
+    up.answer("key-b", 429, &[("retry-after", "30")]);
+    assert_eq!(call().await, 429);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = db.list_credit_calls(principal, 10).await.unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].state, CreditCallState::Rejected);
+}

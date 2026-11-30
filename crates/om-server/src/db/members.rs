@@ -41,7 +41,7 @@ fn token_from_row(r: &Row<'_>) -> rusqlite::Result<DeviceTokenRecord> {
     })
 }
 
-fn get_member_in(conn: &Connection, id: &MemberId) -> CoreResult<MemberRecord> {
+pub(super) fn get_member_in(conn: &Connection, id: &MemberId) -> CoreResult<MemberRecord> {
     conn.query_row(
         &format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1"),
         [id.as_str()],

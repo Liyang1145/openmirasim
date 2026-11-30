@@ -24,6 +24,7 @@ pub mod api;
 pub mod approval;
 pub mod auth;
 pub mod content;
+pub mod credits;
 pub mod dispatch;
 pub mod error;
 pub mod event;
@@ -36,6 +37,7 @@ pub mod sandbox;
 pub mod schedule;
 pub mod session;
 pub mod subscription_pool;
+pub mod usage_dashboard;
 pub mod workspace;
 
 pub use error::{CoreError, CoreResult};

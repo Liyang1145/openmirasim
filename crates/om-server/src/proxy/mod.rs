@@ -25,7 +25,10 @@
 //! have no static key at all ([`ProviderConfig::pooled`]); sessions in spaces without a
 //! pool for it get `503`.
 
+mod credit_meter;
 pub mod crypto;
+pub use credit_meter::CreditRates;
+pub(crate) use credit_meter::CreditTurn;
 pub mod pool;
 #[cfg(test)]
 mod pool_tests;
@@ -194,6 +197,8 @@ struct Grant {
     /// The session's space, which selects its subscription pools.
     space_id: Option<SpaceId>,
     expires_at: Instant,
+    /// The member and turn a metered request is billed to; set by the session actor.
+    credit_turn: Option<CreditTurn>,
     requests: AtomicU64,
     upstream_errors: AtomicU64,
     in_flight: AtomicU64,
@@ -287,6 +292,10 @@ struct Inner {
     pools: Option<Arc<pool::PoolRouter>>,
     /// Upstream clients per account egress proxy URL.
     egress_clients: Mutex<HashMap<String, reqwest::Client>>,
+    /// Shared model credit metering for the providers it lists.
+    credit_meter: Option<credit_meter::CreditMeter>,
+    /// Bounds simultaneous usage collectors for metered responses.
+    credit_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Handle to the running proxy. Cheap to clone.
@@ -399,12 +408,41 @@ impl KeyProxy {
         bind: SocketAddr,
         pools: Option<Arc<pool::PoolRouter>>,
     ) -> CoreResult<(Self, JoinHandle<()>)> {
+        Self::start_full(config, bind, pools, None).await
+    }
+
+    /// [`KeyProxy::start`] that meters the providers listed in `rates` against the
+    /// session's space credit pool.
+    pub async fn start_with_credit_pool(
+        config: ProxyConfig,
+        bind: SocketAddr,
+        db: crate::db::Db,
+        rates: CreditRates,
+    ) -> CoreResult<(Self, JoinHandle<()>)> {
+        Self::start_full(config, bind, None, Some((db, rates))).await
+    }
+
+    /// Subscription pools and shared model credit together; either may be absent.
+    /// Metering applies to the request whichever account (static key or pool) serves it.
+    pub async fn start_full(
+        config: ProxyConfig,
+        bind: SocketAddr,
+        pools: Option<Arc<pool::PoolRouter>>,
+        credit: Option<(crate::db::Db, CreditRates)>,
+    ) -> CoreResult<(Self, JoinHandle<()>)> {
         if !bind.ip().is_loopback() {
             return Err(CoreError::InvalidInput(
                 "the key proxy only listens on a loopback address".into(),
             ));
         }
         let providers = validate(&config)?;
+        let credit_meter = match credit {
+            Some((db, rates)) => {
+                rates.validate(|id| providers.contains_key(id))?;
+                Some(credit_meter::CreditMeter { rates, db })
+            }
+            None => None,
+        };
         let mut builder = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
@@ -421,8 +459,13 @@ impl KeyProxy {
         let body_slots = Arc::new(tokio::sync::Semaphore::new(
             config.max_concurrent.clamp(1, 16),
         ));
+        let credit_slots = Arc::new(tokio::sync::Semaphore::new(
+            config.max_concurrent.clamp(1, 16),
+        ));
         let proxy = Self {
             inner: Arc::new(Inner {
+                credit_meter,
+                credit_slots,
                 in_flight,
                 body_slots,
                 addr,
@@ -450,6 +493,35 @@ impl KeyProxy {
 
     pub fn addr(&self) -> SocketAddr {
         self.inner.addr
+    }
+
+    /// Whether shared model credit metering is on.
+    pub(crate) fn has_credit_pool(&self) -> bool {
+        self.inner.credit_meter.is_some()
+    }
+
+    /// Each configured provider and whether its calls are metered, sorted by id.
+    pub(crate) fn provider_status(&self) -> Vec<om_core::usage_dashboard::ProviderPlanStatus> {
+        let mut v: Vec<_> = self
+            .inner
+            .providers
+            .keys()
+            .map(|id| om_core::usage_dashboard::ProviderPlanStatus {
+                provider: id.clone(),
+                metered: self
+                    .inner
+                    .credit_meter
+                    .as_ref()
+                    .is_some_and(|meter| meter.includes(id)),
+            })
+            .collect();
+        v.sort_by(|a, b| a.provider.cmp(&b.provider));
+        v
+    }
+
+    /// The billing slot of a live grant, when metering is on.
+    pub(crate) fn credit_turn(&self, grant: &SessionGrant) -> Option<CreditTurn> {
+        self.lookup(&grant.token)?.credit_turn.clone()
     }
 
     /// Configured providers, sorted by id, without keys.
@@ -495,6 +567,7 @@ impl KeyProxy {
             session_id: session_id.clone(),
             space_id,
             expires_at: Instant::now() + self.inner.config.token_ttl,
+            credit_turn: self.has_credit_pool().then(CreditTurn::default),
             requests: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -790,6 +863,28 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         return error(StatusCode::BAD_REQUEST, "path not allowed");
     };
     let req_query = req.uri().query().map(str::to_owned);
+
+    let meter = proxy
+        .inner
+        .credit_meter
+        .as_ref()
+        .filter(|meter| meter.includes(&provider_id));
+    let metered = match meter {
+        Some(meter) => match credit_meter::route(provider.config.kind, &method, raw_rest) {
+            Ok(Some(api)) => {
+                let Some(payer) = grant.credit_turn.as_ref().and_then(CreditTurn::payer) else {
+                    return error(
+                        StatusCode::FORBIDDEN,
+                        "shared model credit requires an active member turn",
+                    );
+                };
+                Some((meter, payer, api))
+            }
+            Ok(None) => None,
+            Err(status) => return error(status, "endpoint is not enabled for shared model credit"),
+        },
+        None => None,
+    };
     let raw_rest = raw_rest.to_owned();
 
     // Concurrency: check per-session cap BEFORE acquiring a global slot so a noisy session
@@ -809,6 +904,17 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
     let guard = InFlight {
         grant: grant.clone(),
         _permit: permit,
+    };
+    let credit_slot = if metered.is_some() {
+        let Ok(slot) = proxy.inner.credit_slots.clone().try_acquire_owned() else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shared model credit proxy is busy",
+            );
+        };
+        Some(slot)
+    } else {
+        None
     };
 
     let hop = connection_named(req.headers());
@@ -833,6 +939,53 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
     };
 
+    // Reserve credit before any upstream call. The (possibly rewritten) body is what
+    // every pool attempt replays, and the one charge settles on the final response.
+    let (body, charge) = match metered {
+        Some((meter, payer, api)) => {
+            let (body, charge) = match meter
+                .admit(&grant.session_id, payer, &provider_id, api, body)
+                .await
+            {
+                Ok(result) => result,
+                Err(CoreError::InvalidInput(message)) => {
+                    return error(StatusCode::BAD_REQUEST, &message);
+                }
+                Err(CoreError::LimitExceeded(message)) => {
+                    return error(StatusCode::PAYMENT_REQUIRED, &message);
+                }
+                Err(CoreError::NotFound(message) | CoreError::Forbidden(message)) => {
+                    return error(StatusCode::FORBIDDEN, &message);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, session = %grant.session_id, "cannot reserve model credit");
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "shared model credit is unavailable",
+                    );
+                }
+            };
+            headers.remove(header::CONTENT_ENCODING);
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            (
+                body,
+                Some(Charge {
+                    charge,
+                    api,
+                    _slot: credit_slot,
+                }),
+            )
+        }
+        None => (body, None),
+    };
+
     let pool = proxy.inner.pools.as_ref().and_then(|router| {
         let space = grant.space_id.as_ref()?;
         Some((router, router.pool_for(space, &provider_id)?))
@@ -847,10 +1000,11 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
             headers,
             body,
         };
-        return forward_pooled(&proxy, router, &pool_id, &grant, target, guard).await;
+        return forward_pooled(&proxy, router, &pool_id, &grant, target, guard, charge).await;
     }
 
     let Some(key) = provider.key_header.clone() else {
+        settle_rejected(charge).await;
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no upstream account is configured for this provider in this space",
@@ -879,21 +1033,63 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
             return error(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
-    stream_back(resp, guard)
+    stream_back(resp, guard, charge).await
+}
+
+/// A reserved credit call riding on one proxied request.
+struct Charge {
+    charge: credit_meter::PendingCharge,
+    api: credit_meter::WireApi,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Releases a reservation for a request that never reached a model.
+async fn settle_rejected(charge: Option<Charge>) {
+    if let Some(mut c) = charge {
+        c.charge
+            .finish(crate::db::credits::CreditSettlement::Rejected)
+            .await;
+    }
 }
 
 /// Copies an upstream response back to the client, holding `held` (concurrency slots,
 /// pool lease) until the body is fully streamed.
-fn stream_back<H: Send + Sync + 'static>(resp: reqwest::Response, held: H) -> Response {
-    let mut out = Response::builder().status(resp.status());
-    let hop = connection_named(resp.headers());
-    for (name, value) in resp.headers() {
+/// A metered response settles its credit call from the usage it carries; any other
+/// status settles as rejected or unverified before the body is streamed.
+async fn stream_back<H: Send + Sync + 'static>(
+    resp: reqwest::Response,
+    held: H,
+    charge: Option<Charge>,
+) -> Response {
+    use futures::StreamExt;
+    let reply = credit_meter::UpstreamReply::from(resp);
+    let mut out = Response::builder().status(reply.status);
+    let hop = connection_named(&reply.headers);
+    for (name, value) in &reply.headers {
         if !drop_response_header(name) && !hop.iter().any(|h| h == name.as_str()) {
             out = out.header(name, value);
         }
     }
-    let stream = futures::StreamExt::map(resp.bytes_stream(), move |chunk| {
-        let _held = &held;
+    let (body, slot) = match charge {
+        Some(Charge { charge, api, _slot }) if reply.status.is_success() => {
+            (charge.stream(reply, api).boxed(), _slot)
+        }
+        Some(Charge {
+            mut charge, _slot, ..
+        }) => {
+            use crate::db::credits::CreditSettlement;
+            let settlement = if credit_meter::rejected(reply.status) {
+                CreditSettlement::Rejected
+            } else {
+                CreditSettlement::Unverified
+            };
+            charge.finish(settlement).await;
+            (reply.body, _slot)
+        }
+        None => (reply.body, None),
+    };
+    let stream = body.map(move |chunk| {
+        let _held = (&held, &slot);
         chunk
     });
     out.body(Body::from_stream(stream))
@@ -949,17 +1145,25 @@ async fn forward_pooled(
     grant: &Arc<Grant>,
     t: Target<'_>,
     guard: InFlight,
+    charge: Option<Charge>,
 ) -> Response {
     use pool::{AcquireError, Outcome};
     let max_attempts = router_attempts(router);
     let mut excluded: std::collections::HashSet<PoolAccountId> = Default::default();
     let mut last: Option<(reqwest::Response, pool::PoolLease)> = None;
+    // A transport error may hit after the model already ran, so such a request is
+    // never released as rejected.
+    let mut maybe_ran = false;
     for _ in 0..max_attempts {
         let lease = match router.acquire(pool_id, &grant.session_id, &excluded) {
             Ok(l) => l,
             Err(e) => {
                 if let Some((resp, lease)) = last {
-                    return stream_back(resp, (guard, lease));
+                    return stream_back(resp, (guard, lease), charge).await;
+                }
+                if !maybe_ran {
+                    // No account was ever reached: nothing ran on a model.
+                    settle_rejected(charge).await;
                 }
                 return match e {
                     AcquireError::Busy => error(
@@ -985,6 +1189,7 @@ async fn forward_pooled(
         excluded.insert(lease.account_id.clone());
         let base = lease.base.as_ref().unwrap_or(&t.provider.base);
         let Some(url) = upstream_url(base, t.raw_rest, t.query) else {
+            settle_rejected(charge).await;
             return error(StatusCode::BAD_REQUEST, "path not allowed");
         };
         let Some(key) = key_header(t.provider.config.kind, &lease.secret.api_key) else {
@@ -1015,6 +1220,7 @@ async fn forward_pooled(
                     "pooled upstream request failed"
                 );
                 router.report(&lease, Outcome::Transport);
+                maybe_ran = true;
                 continue;
             }
         };
@@ -1022,15 +1228,19 @@ async fn forward_pooled(
         let retry = outcome.retry_elsewhere();
         router.report(&lease, outcome);
         if !retry {
-            return stream_back(resp, (guard, lease));
+            return stream_back(resp, (guard, lease), charge).await;
         }
         grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
         // Keep the latest failure to pass through if no account is left.
         last = Some((resp, lease));
     }
     match last {
-        Some((resp, lease)) => stream_back(resp, (guard, lease)),
-        None => error(StatusCode::BAD_GATEWAY, "upstream request failed"),
+        Some((resp, lease)) => stream_back(resp, (guard, lease), charge).await,
+        None => {
+            // Only transport failures: a model may have run, so the hold stays unverified.
+            drop(charge);
+            error(StatusCode::BAD_GATEWAY, "upstream request failed")
+        }
     }
 }
 
