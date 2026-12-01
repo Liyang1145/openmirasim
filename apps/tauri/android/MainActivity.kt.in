@@ -1,33 +1,101 @@
 package __PACKAGE__
 
 import android.content.res.Configuration
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.RoundedCorner
-import android.view.ViewGroup
+import android.view.View
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import java.util.Locale
 import org.json.JSONObject
 
 /**
- * Draws edge to edge and tells the web UI about the device: the status and navigation
- * bars (so the floating nav clears the status bar), the screen's bottom corner radius (so
- * the composer's corners run concentric with the screen's), the keyboard (the web view
- * shrinks above it), dark mode, the Material You accent and the system font scale.
+ * Edge-to-edge Android bridge for OpenMirasim (API 28-35+):
+ * 1. Mandatory edge-to-edge + display cutout alignment across API 28-35+ without OEM contrast scrims.
+ * 2. Thread-safe synchronous first-paint inset computation (never returns empty `{}` on cold start).
+ * 3. In-app light/dark theme sync for status & navigation bar icon contrast.
+ * 4. Smooth 60/120fps IME tracking via WindowInsetsAnimationCompat (`--sa-ime`) with IME-strip
+ *    on API 30+ to prevent Chromium M139+ double-lift.
+ * 5. Material You HCT accent tones on API 31+ for zero-`color-mix()` dynamic theming.
+ * 6. Hardware/gesture Back stack delegation to `window.__omHandleBack?.()` with background keep-alive.
  *
- * The page reads `window.OmDevice.info()` (JSON) and listens for the `om-device` event.
  * Written over the generated MainActivity by scripts/android-main-activity.py.
  */
 class MainActivity : TauriActivity() {
-  @Volatile private var deviceJson: String = "{}"
+  @Volatile private var deviceJson: String = ""
+  @Volatile private var currentImePx: Int = 0
+  @Volatile private var imeAnimating: Boolean = false
+  @Volatile private var lightSystemBarsOverride: Boolean? = null
   private var webViewRef: WebView? = null
 
+  @Suppress("DEPRECATION")
   override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge()
+    val systemDark = isSystemNightMode(resources.configuration)
+    val initialBarStyle = if (systemDark) {
+      SystemBarStyle.dark(Color.TRANSPARENT)
+    } else {
+      SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+    }
+    enableEdgeToEdge(
+      statusBarStyle = initialBarStyle,
+      navigationBarStyle = initialBarStyle,
+    )
     super.onCreate(savedInstanceState)
+
+    // Keep decor edge-to-edge on API 28-34 (mandatory on API 35+).
+    // Keep SOFT_INPUT_ADJUST_RESIZE so WindowInsetsCompat.Type.ime() and
+    // WindowInsetsAnimationCompat fire reliably; strip Type.ime() on API 30+ before returning
+    // insets to WebView so Chromium M139+ never double-shrinks the viewport alongside `--sa-ime`.
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val lp = window.attributes
+      lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      } else {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+      window.attributes = lp
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      window.isStatusBarContrastEnforced = false
+      window.isNavigationBarContrastEnforced = false
+    }
+    applySystemBarAppearance(!systemDark)
+
+    // Pre-seed cold-start snapshot on UI thread using pure resources fallback.
+    deviceJson = buildDeviceJson(null, 0)
+
+    // Delegate Android hardware / predictive gesture Back to the WebView layer stack first.
+    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val wv = webViewRef
+        if (wv == null) {
+          moveTaskToBack(false)
+          return
+        }
+        wv.evaluateJavascript(
+          "(function(){try{return !!(window.__omHandleBack&&window.__omHandleBack());}catch(e){return false;}})()",
+        ) { result ->
+          if (result != "true") {
+            // Keep process alive in background so local om_tunnel gateway stays warm.
+            moveTaskToBack(false)
+          }
+        }
+      }
+    })
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -35,58 +103,246 @@ class MainActivity : TauriActivity() {
     webViewRef = webView
     webView.settings.textZoom = (resources.configuration.fontScale * 100).toInt()
     webView.addJavascriptInterface(Bridge(), "OmDevice")
+
+    // Seed on UI thread immediately (root insets or status_bar_height fallback) before first JS read.
+    deviceJson = buildDeviceJson(ViewCompat.getRootWindowInsets(webView), currentImePx)
+
     ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
-      update(v as WebView, insets)
+      if (!imeAnimating) {
+        val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+        currentImePx = if (imeVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
+      }
+      dispatchDeviceSnapshot(v as WebView, insets, currentImePx)
+      stripImeInsets(insets)
+    }
+
+    // Smooth per-frame IME tracking (API 30+ native, API 28-29 compat) with zero native relayout jump.
+    ViewCompat.setWindowInsetsAnimationCallback(
+      webView,
+      object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+        override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+          if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+            imeAnimating = true
+          }
+        }
+
+        override fun onProgress(
+          insets: WindowInsetsCompat,
+          runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+        ): WindowInsetsCompat {
+          val imeAnim = runningAnimations.any {
+            (it.typeMask and WindowInsetsCompat.Type.ime()) != 0
+          }
+          if (imeAnim) {
+            val imePx = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            currentImePx = imePx
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val imeDp = imePx / density
+            // Locale.US guarantees '.' decimal separator (never ',' on European locales).
+            val imeFormatted = String.format(Locale.US, "%.1f", imeDp)
+            val imeOpenStr = if (imePx > 0) "true" else "false"
+            webView.post {
+              webView.evaluateJavascript(
+                "if(window.__omSetIme){window.__omSetIme($imeFormatted);}else{" +
+                  "document.documentElement.style.setProperty('--sa-ime','${imeFormatted}px');" +
+                  "document.documentElement.dataset.imeOpen='$imeOpenStr';}",
+                null,
+              )
+            }
+          }
+          return stripImeInsets(insets)
+        }
+
+        override fun onEnd(animation: WindowInsetsAnimationCompat) {
+          if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
+            imeAnimating = false
+            ViewCompat.getRootWindowInsets(webView)?.let { finalInsets ->
+              val imeVisible = finalInsets.isVisible(WindowInsetsCompat.Type.ime())
+              currentImePx = if (imeVisible) finalInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
+              dispatchDeviceSnapshot(webView, finalInsets, currentImePx)
+            }
+          }
+        }
+      },
+    )
+
+    // Standard View attach listener (no extra androidx.core:core-ktx dependency required).
+    if (webView.isAttachedToWindow) {
+      ViewCompat.requestApplyInsets(webView)
+    } else {
+      webView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) {
+          v.removeOnAttachStateChangeListener(this)
+          ViewCompat.requestApplyInsets(v)
+        }
+
+        override fun onViewDetachedFromWindow(v: View) {}
+      })
+    }
+  }
+
+  /**
+   * Strips IME insets before forwarding to Chromium WebView on API 30+ so modern WebViews
+   * (Chromium M139+) with `interactive-widget=resizes-content` do not shrink the layout
+   * viewport on top of our `--sa-ime` CSS offset.
+   */
+  private fun stripImeInsets(insets: WindowInsetsCompat): WindowInsetsCompat =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      WindowInsetsCompat.Builder(insets)
+        .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+        .build()
+    } else {
       insets
     }
-    ViewCompat.requestApplyInsets(webView)
-  }
 
   inner class Bridge {
+    /**
+     * Always returns valid JSON synchronously on WebView's JavaBridge thread.
+     * Never touches the View hierarchy off the UI thread; relies on UI-thread seeded `deviceJson`
+     * with a pure resources-only fallback if called before first inset pass.
+     */
     @JavascriptInterface
-    fun info(): String = deviceJson
+    fun info(): String {
+      val cached = deviceJson
+      if (cached.isNotEmpty() && cached != "{}") return cached
+      val fallback = buildDeviceJson(null, currentImePx)
+      deviceJson = fallback
+      return fallback
+    }
+
+    /** Called by web boot/mount to eliminate any race between onWebViewCreate and React mount. */
+    @JavascriptInterface
+    fun requestInsets() {
+      webViewRef?.let { wv -> wv.post { ViewCompat.requestApplyInsets(wv) } }
+    }
+
+    /** Syncs Android status/nav bar icon luminance with the resolved in-app theme. */
+    @JavascriptInterface
+    fun setSystemBars(light: Boolean) {
+      lightSystemBarsOverride = light
+      runOnUiThread { applySystemBarAppearance(light) }
+    }
+
+    /** Alias for backwards compatibility with older callers. */
+    @JavascriptInterface
+    fun setSystemBarAppearance(lightBars: Boolean) {
+      setSystemBars(lightBars)
+    }
   }
 
-  private fun update(webView: WebView, insets: WindowInsetsCompat) {
-    val density = resources.displayMetrics.density.coerceAtLeast(1f)
-    val bars = insets.getInsets(
-      WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+  private fun applySystemBarAppearance(lightBars: Boolean) {
+    window.decorView.setBackgroundColor(if (lightBars) BG_LIGHT else BG_DARK)
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = lightBars
+    controller.isAppearanceLightNavigationBars = lightBars
+  }
+
+  private fun isSystemNightMode(config: Configuration): Boolean =
+    (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+  private fun fallbackStatusBarHeightPx(): Int {
+    val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+    return if (id > 0) resources.getDimensionPixelSize(id) else (28 * resources.displayMetrics.density).toInt()
+  }
+
+  private fun toHex(color: Int): String =
+    String.format(Locale.US, "#%06X", 0xFFFFFF and color)
+
+  private fun toRgba(color: Int, alpha: Float): String =
+    String.format(
+      Locale.US,
+      "rgba(%d, %d, %d, %.2f)",
+      Color.red(color),
+      Color.green(color),
+      Color.blue(color),
+      alpha,
     )
-    // With the keyboard up the web view ends at the keyboard, so nothing hides under it.
-    val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
-    val ime = if (imeVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
-    (webView.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
-      if (it.bottomMargin != ime) {
-        it.bottomMargin = ime
-        webView.layoutParams = it
+
+  private fun buildDeviceJson(insets: WindowInsetsCompat?, imePx: Int): String {
+    val density = resources.displayMetrics.density.coerceAtLeast(1f)
+    val topPx: Int
+    val leftPx: Int
+    val rightPx: Int
+    val bottomPx: Int
+    var cornerBottomPx = 0
+    var cornerTopPx = 0
+
+    if (insets != null) {
+      val bars = insets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+      )
+      topPx = bars.top
+      leftPx = bars.left
+      rightPx = bars.right
+      bottomPx = bars.bottom
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        insets.toWindowInsets()?.let { wi ->
+          cornerBottomPx = maxOf(
+            wi.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+            wi.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
+          )
+          cornerTopPx = maxOf(
+            wi.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+            wi.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0,
+          )
+        }
       }
+    } else {
+      // Pre-attach cold-start safety net: never report top=0 on Android.
+      topPx = fallbackStatusBarHeightPx()
+      leftPx = 0
+      rightPx = 0
+      bottomPx = 0
     }
-    var corner = 0
-    if (Build.VERSION.SDK_INT >= 31) {
-      insets.toWindowInsets()?.let { wi ->
-        val left = wi.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0
-        val right = wi.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0
-        corner = maxOf(left, right)
-      }
-    }
-    val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-      Configuration.UI_MODE_NIGHT_YES
+
+    val imeOpen = imePx > 0
+    val dark = isSystemNightMode(resources.configuration)
     val info = JSONObject()
-    info.put("top", (bars.top / density).toDouble())
-    info.put("left", (bars.left / density).toDouble())
-    info.put("right", (bars.right / density).toDouble())
-    info.put("bottom", if (imeVisible) 0.0 else (bars.bottom / density).toDouble())
-    info.put("cornerBottom", if (imeVisible) 0.0 else (corner / density).toDouble())
+    info.put("platform", "android")
+    info.put("sdkInt", Build.VERSION.SDK_INT)
+    info.put("top", (topPx / density).toDouble())
+    info.put("left", (leftPx / density).toDouble())
+    info.put("right", (rightPx / density).toDouble())
+    info.put("bottom", (bottomPx / density).toDouble())
+    info.put("ime", (imePx / density).toDouble())
+    info.put("imeOpen", imeOpen)
+    info.put("cornerBottom", if (imeOpen) 0.0 else (cornerBottomPx / density).toDouble())
+    info.put("cornerTop", (cornerTopPx / density).toDouble())
     info.put("dark", dark)
-    if (Build.VERSION.SDK_INT >= 31) {
-      // Primary button text is always white (#ffffff), so keep `--accent` on tone 600
-      // (sufficient contrast in both light and dark themes) and expose theme-aware text accents.
-      info.put("accent", String.format("#%06X", 0xFFFFFF and getColor(android.R.color.system_accent1_600)))
-      info.put("accentTextDark", String.format("#%06X", 0xFFFFFF and getColor(android.R.color.system_accent1_200)))
-      info.put("accentTextLight", String.format("#%06X", 0xFFFFFF and getColor(android.R.color.system_accent1_700)))
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // Pure resources lookup (theme = null) is thread-safe on JavaBridge and UI threads.
+      val accent600 = resources.getColor(android.R.color.system_accent1_600, null)
+      val accent700 = resources.getColor(android.R.color.system_accent1_700, null)
+      val accent200 = resources.getColor(android.R.color.system_accent1_200, null)
+      val accent300 = resources.getColor(android.R.color.system_accent1_300, null)
+      info.put("accent", toHex(accent600))
+      info.put("accentHover", toHex(accent700))
+      info.put("accentTextDark", toHex(accent200))
+      info.put("accentTextLight", toHex(accent700))
+      info.put("accentRingDark", toHex(accent300))
+      info.put("accentRingLight", toHex(accent600))
+      info.put("accentSoftDark", toRgba(accent300, 0.16f))
+      info.put("accentSoftLight", toRgba(accent600, 0.12f))
+      info.put("accentBorderDark", toRgba(accent200, 0.30f))
+      info.put("accentBorderLight", toRgba(accent700, 0.24f))
     }
-    deviceJson = info.toString()
-    webView.post { webView.evaluateJavascript("window.dispatchEvent(new Event('om-device'))", null) }
+    return info.toString()
+  }
+
+  private fun dispatchDeviceSnapshot(webView: WebView, insets: WindowInsetsCompat, imePx: Int) {
+    deviceJson = buildDeviceJson(insets, imePx)
+    webView.post {
+      webView.evaluateJavascript("window.dispatchEvent(new Event('om-device'))", null)
+    }
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      webViewRef?.let { ViewCompat.requestApplyInsets(it) }
+      val light = lightSystemBarsOverride ?: !isSystemNightMode(resources.configuration)
+      applySystemBarAppearance(light)
+    }
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {
@@ -95,10 +351,19 @@ class MainActivity : TauriActivity() {
       it.settings.textZoom = (newConfig.fontScale * 100).toInt()
       ViewCompat.requestApplyInsets(it)
     }
+    // If user follows system theme (no override), keep status bar icons synced with OS night mode.
+    if (lightSystemBarsOverride == null) {
+      applySystemBarAppearance(!isSystemNightMode(newConfig))
+    }
   }
 
   override fun onDestroy() {
     webViewRef = null
     super.onDestroy()
+  }
+
+  companion object {
+    private val BG_DARK = Color.rgb(0x11, 0x16, 0x26)
+    private val BG_LIGHT = Color.rgb(0xE8, 0xEE, 0xF7)
   }
 }

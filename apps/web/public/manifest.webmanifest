@@ -5,8 +5,9 @@
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0e1116",
-  "theme_color": "#0e1116",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "background_color": "#111626",
+  "theme_color": "#111626",
   "orientation": "any",
   "icons": [
     {
@@ -14,6 +15,26 @@
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "主页",
+      "short_name": "主页",
+      "description": "待处理审批与关注收件箱",
+      "url": "/#/home?filter=actionable"
+    },
+    {
+      "name": "聊天",
+      "short_name": "聊天",
+      "description": "打开当前 AI Agent 对话流",
+      "url": "/#/chat"
+    },
+    {
+      "name": "项目",
+      "short_name": "项目",
+      "description": "进入团队协作空间与频道",
+      "url": "/#/projects/rooms"
     }
   ]
 }
