@@ -71,7 +71,16 @@ impl HostPolicy {
         {
             return true;
         }
-        !self.inner.loopback_only && self.inner.hosts.is_empty()
+        // On non-loopback binds without explicit OM_ALLOWED_HOSTS, answer literal IP
+        // addresses (e.g. LAN/Tailscale IPs) but reject arbitrary DNS hostnames so
+        // DNS-rebinding pages (`evil.example`) cannot synthesize a same-origin `Host`.
+        !self.inner.loopback_only
+            && self.inner.hosts.is_empty()
+            && name
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok()
     }
 
     fn origin_ok(&self, origin: &str, host: &str) -> bool {
@@ -92,8 +101,34 @@ impl HostPolicy {
 
     /// Checks one request's headers; `Err` is the status and message to answer with.
     pub fn check(&self, headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
-        let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-            return Err((StatusCode::BAD_REQUEST, "missing Host header"));
+        self.check_request(headers, None)
+    }
+
+    /// Checks `Host` (and/or HTTP/2 `:authority`) and `Origin` headers.
+    pub fn check_request(
+        &self,
+        headers: &HeaderMap,
+        authority: Option<&str>,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        let mut host_headers = headers.get_all(header::HOST).iter();
+        let host_hdr = match (host_headers.next(), host_headers.next()) {
+            (Some(_), Some(_)) => {
+                return Err((StatusCode::BAD_REQUEST, "duplicate Host header"));
+            }
+            (Some(h), None) => Some(
+                h.to_str()
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "invalid Host header"))?,
+            ),
+            (None, None) => None,
+            (None, Some(_)) => unreachable!(),
+        };
+        let host = match (host_hdr, authority) {
+            (Some(h), Some(a)) if !h.trim().eq_ignore_ascii_case(a.trim()) => {
+                return Err((StatusCode::BAD_REQUEST, "Host and authority disagree"));
+            }
+            (Some(h), _) => h,
+            (None, Some(a)) => a,
+            (None, None) => return Err((StatusCode::BAD_REQUEST, "missing Host header")),
         };
         if !self.host_ok(host) {
             return Err((
@@ -131,7 +166,8 @@ fn host_name(host: &str) -> String {
 
 /// Axum middleware applying a [`HostPolicy`].
 pub async fn guard(State(policy): State<HostPolicy>, req: Request, next: Next) -> Response {
-    match policy.check(req.headers()) {
+    let authority = req.uri().authority().map(|a| a.as_str());
+    match policy.check_request(req.headers(), authority) {
         Ok(()) => next.run(req).await,
         Err((status, message)) => (status, message).into_response(),
     }
@@ -179,9 +215,16 @@ mod tests {
     }
 
     #[test]
-    fn other_binds_answer_any_host_unless_listed() {
+    fn other_binds_answer_literal_ips_unless_listed() {
         let p = HostPolicy::for_bind("0.0.0.0:4939".parse().unwrap(), &[], None);
         assert!(p.check(&headers("192.168.1.20:4939", None)).is_ok());
+        // Arbitrary DNS names must be allowlisted via OM_ALLOWED_HOSTS to stop DNS rebinding.
+        assert_eq!(
+            p.check(&headers("evil.example:4939", Some("http://evil.example:4939")))
+                .unwrap_err()
+                .0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
         let p = HostPolicy::for_bind(
             "0.0.0.0:4939".parse().unwrap(),
             &["om.example.com".into()],
@@ -189,6 +232,11 @@ mod tests {
         );
         assert!(p.check(&headers("om.example.com", None)).is_ok());
         assert!(p.check(&headers("192.168.1.20:4939", None)).is_err());
+        // HTTP/2 `:authority` without `Host` is accepted; duplicate `Host` is rejected.
+        assert!(p.check_request(&HeaderMap::new(), Some("om.example.com")).is_ok());
+        let mut dup = headers("om.example.com", None);
+        dup.append(header::HOST, "evil.example".parse().unwrap());
+        assert_eq!(p.check(&dup).unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[test]

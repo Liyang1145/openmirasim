@@ -64,7 +64,7 @@ pub struct PushTestResponse {
     pub message: String,
 }
 
-fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+pub(crate) fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
     let oct = v4.octets();
     let is_zero_net = oct[0] == 0;
     let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10
@@ -82,7 +82,7 @@ fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
         || is_reserved
 }
 
-fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
+pub(crate) fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return mapped.is_loopback() || is_disallowed_ipv4(mapped);
     }

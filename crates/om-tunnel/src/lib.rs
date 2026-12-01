@@ -32,9 +32,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Uri};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// The Noise pattern: the initiator (client) knows the responder's (server's) static key.
@@ -46,6 +48,10 @@ const PROLOGUE: &[u8] = b"openmirasim-tunnel/1 ";
 const CHUNK: usize = 16 * 1024;
 const TAG: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// If the gateway stops sending pings or opens for this long, reconnect the control socket.
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+/// Maximum concurrent tunneled data streams per client listener or host agent.
+const MAX_CONCURRENT_STREAMS: usize = 256;
 /// Paths on the gateway.
 pub const HOST_CONTROL_PATH: &str = "/_om/host/control";
 pub const HOST_DATA_PATH: &str = "/_om/host/data";
@@ -211,8 +217,37 @@ impl ConnectCode {
         if c.v != 1 {
             return Err("connection code from a newer version".into());
         }
-        if !(c.gw.starts_with("wss://") || c.gw.starts_with("ws://")) {
+        let uri: Uri = c
+            .gw
+            .parse()
+            .map_err(|_| "connection code has an invalid gateway URL".to_string())?;
+        let scheme = uri.scheme_str().unwrap_or_default();
+        if scheme != "wss" && scheme != "ws" {
             return Err("connection code has no ws:// or wss:// gateway".into());
+        }
+        let Some(authority) = uri.authority() else {
+            return Err("connection code gateway URL has no host".into());
+        };
+        if authority.as_str().contains('@')
+            || uri.query().is_some()
+            || c.gw.contains('?')
+            || c.gw.contains('#')
+        {
+            return Err(
+                "connection code gateway URL must not include credentials, query or fragment"
+                    .into(),
+            );
+        }
+        let host_raw = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let is_loopback = host_raw.eq_ignore_ascii_case("localhost")
+            || host_raw
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if scheme == "ws" && !is_loopback {
+            return Err("plaintext ws:// gateways are only permitted on loopback addresses".into());
         }
         let pk = B64
             .decode(&c.pk)
@@ -266,7 +301,12 @@ async fn connect(url: &str, bearer: Option<&str>) -> io::Result<Ws> {
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(other)?,
         );
     }
-    let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(other)?;
+    let ws_cfg = WebSocketConfig::default()
+        .max_frame_size(Some(CHUNK + TAG + 64))
+        .max_message_size(Some(CHUNK + TAG + 64));
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
+        .await
+        .map_err(other)?;
     Ok(ws)
 }
 
@@ -331,7 +371,8 @@ async fn handshake_responder(ws: &mut Ws, key: &HostKey) -> io::Result<Stateless
     hs.into_stateless_transport_mode().map_err(other)
 }
 
-/// Moves bytes between a TCP stream and an encrypted WebSocket until either side ends.
+/// Moves bytes between a TCP stream and an encrypted WebSocket until both halves reach
+/// authenticated EOF (a 0-byte encrypted Noise frame) or either side errors.
 async fn pump(ws: Ws, tcp: TcpStream, noise: StatelessTransportState) -> io::Result<()> {
     let noise = Arc::new(noise);
     let (mut sink, mut stream) = ws.split();
@@ -343,22 +384,24 @@ async fn pump(ws: Ws, tcp: TcpStream, noise: StatelessTransportState) -> io::Res
         let mut nonce: u64 = 0;
         loop {
             let n = rd.read(&mut plain).await?;
-            if n == 0 {
-                let _ = sink.send(Message::Close(None)).await;
-                return Ok::<(), io::Error>(());
-            }
             let len = up_noise
                 .write_message(nonce, &plain[..n], &mut cipher)
                 .map_err(other)?;
-            nonce += 1;
+            nonce = nonce
+                .checked_add(1)
+                .ok_or_else(|| other("tunnel nonce exhausted"))?;
             sink.send(Message::Binary(cipher[..len].to_vec().into()))
                 .await
                 .map_err(other)?;
+            if n == 0 {
+                return Ok::<(), io::Error>(());
+            }
         }
     };
     let down = async move {
         let mut plain = vec![0u8; CHUNK + TAG];
         let mut nonce: u64 = 0;
+        let mut authenticated_eof = false;
         while let Some(msg) = stream.next().await {
             match msg.map_err(other)? {
                 Message::Binary(b) => {
@@ -368,7 +411,13 @@ async fn pump(ws: Ws, tcp: TcpStream, noise: StatelessTransportState) -> io::Res
                     let n = noise
                         .read_message(nonce, &b, &mut plain)
                         .map_err(|_| other("tunnel frame failed to decrypt"))?;
-                    nonce += 1;
+                    nonce = nonce
+                        .checked_add(1)
+                        .ok_or_else(|| other("tunnel nonce exhausted"))?;
+                    if n == 0 {
+                        authenticated_eof = true;
+                        break;
+                    }
                     wr.write_all(&plain[..n]).await?;
                 }
                 Message::Close(_) => break,
@@ -376,13 +425,17 @@ async fn pump(ws: Ws, tcp: TcpStream, noise: StatelessTransportState) -> io::Res
                 Message::Text(_) => return Err(other("unexpected text frame in tunnel")),
             }
         }
+        if !authenticated_eof {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tunnel closed before authenticated EOF",
+            ));
+        }
         let _ = wr.shutdown().await;
         Ok(())
     };
-    tokio::select! {
-        r = up => r,
-        r = down => r,
-    }
+    tokio::try_join!(up, down)?;
+    Ok(())
 }
 
 /// Opens one tunnel stream to the server the code names.
@@ -399,10 +452,16 @@ pub async fn dial(code: &ConnectCode) -> io::Result<(Ws, StatelessTransportState
 /// gateway. Runs until the listener fails.
 pub async fn serve_client(code: ConnectCode, listener: TcpListener) -> io::Result<()> {
     let code = Arc::new(code);
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
     loop {
         let (tcp, _) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::warn!(host = %code.host, "client tunnel concurrency limit reached");
+            continue;
+        };
         let code = Arc::clone(&code);
         tokio::spawn(async move {
+            let _permit = permit;
             match dial(&code).await {
                 Ok((ws, noise)) => {
                     if let Err(e) = pump(ws, tcp, noise).await {
@@ -470,22 +529,42 @@ async fn control_session(cfg: &HostConfig) -> io::Result<()> {
         cfg.key.host_id()
     );
     let mut ws = connect(&url, Some(&cfg.secret)).await?;
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
     tracing::info!(gateway = %cfg.gateway, host = %cfg.key.host_id(), "registered at gateway");
-    while let Some(msg) = ws.next().await {
+    loop {
+        let next = tokio::time::timeout(CONTROL_IDLE_TIMEOUT, ws.next())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "gateway control channel idle timeout",
+                )
+            })?;
+        let Some(msg) = next else { break };
         match msg.map_err(other)? {
             Message::Text(t) => {
                 let Ok(open) = serde_json::from_str::<Open>(&t) else {
                     continue;
                 };
-                if !open
-                    .open
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                if open.open.is_empty()
+                    || open.open.len() > 64
+                    || !open
+                        .open
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-')
                 {
                     continue;
                 }
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    tracing::warn!(
+                        host = %cfg.key.host_id(),
+                        "host tunnel concurrency limit reached"
+                    );
+                    continue;
+                };
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = data_stream(&cfg, &open.open).await {
                         tracing::debug!(error = %e, "host tunnel stream ended");
                     }

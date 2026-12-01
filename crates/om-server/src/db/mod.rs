@@ -787,6 +787,22 @@ impl Db {
             // permanently inflate `to_session`'s dispatch depth after restart.
             tx.execute("DELETE FROM dispatches WHERE submit = 'null'", [])
                 .map_err(storage)?;
+            // Settle orphaned credit holds left by a crash as unverified so stale hold
+            // rows do not accumulate while preserving the reserved debit.
+            let settled_at = now_ms();
+            tx.execute(
+                "DELETE FROM model_credit_holds
+                 WHERE call_id IN (SELECT id FROM model_credit_calls WHERE state = 'held')",
+                [],
+            )
+            .map_err(storage)?;
+            tx.execute(
+                "UPDATE model_credit_calls
+                 SET state = 'unverified', charged = reserved, settled_at = ?1
+                 WHERE state = 'held'",
+                [settled_at],
+            )
+            .map_err(storage)?;
             tx.commit().map_err(storage)?;
             Ok(recovered)
         })

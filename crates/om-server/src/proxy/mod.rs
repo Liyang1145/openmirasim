@@ -49,7 +49,7 @@ use om_core::{CoreError, CoreResult};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -279,6 +279,71 @@ fn parse_upstream_base(raw: &str) -> CoreResult<reqwest::Url> {
     let trimmed = base.path().trim_end_matches('/').to_owned();
     base.set_path(&trimmed);
     Ok(base)
+}
+
+/// Validates that a pool relay or egress proxy URL does not target private, link-local,
+/// metadata, or (unless explicitly enabled) loopback addresses.
+pub(super) fn validate_proxy_target_host(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+) -> CoreResult<()> {
+    let Some(host) = url.host_str() else {
+        return Err(CoreError::InvalidInput("URL must include a host".into()));
+    };
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip_candidate = unbracketed.split('%').next().unwrap_or(unbracketed);
+
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        let is_loopback = match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|m| m.is_loopback())
+            }
+        };
+        if is_loopback {
+            if !allow_loopback {
+                return Err(CoreError::InvalidInput(
+                    "loopback proxy destinations are disabled".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let disallowed = match ip {
+            IpAddr::V4(v4) => crate::api::push::is_disallowed_ipv4(v4),
+            IpAddr::V6(v6) => crate::api::push::is_disallowed_ipv6(v6),
+        };
+        if disallowed {
+            return Err(CoreError::InvalidInput(
+                "proxy destination IP address is not a public destination".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        return Err(CoreError::InvalidInput("invalid IPv6 host in URL".into()));
+    }
+    let domain = host.trim_end_matches('.').to_ascii_lowercase();
+    if domain == "localhost" || domain.ends_with(".localhost") {
+        if !allow_loopback {
+            return Err(CoreError::InvalidInput(
+                "localhost proxy destinations are disabled".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if domain.ends_with(".internal")
+        || domain.ends_with(".local")
+        || domain == "metadata"
+        || domain == "metadata.google.internal"
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "proxy destination host `{domain}` is not a public destination"
+        )));
+    }
+    Ok(())
 }
 
 struct Inner {
@@ -592,9 +657,14 @@ impl KeyProxy {
 
     /// Revokes the session's token. Call when the session's agent stops.
     pub fn revoke_session(&self, session_id: &SessionId) {
-        let mut store = self.store();
-        if let Some(h) = store.by_session.remove(session_id) {
-            store.grants.remove(&h);
+        {
+            let mut store = self.store();
+            if let Some(h) = store.by_session.remove(session_id) {
+                store.grants.remove(&h);
+            }
+        }
+        if let Some(pools) = &self.inner.pools {
+            pools.forget_session(session_id);
         }
     }
 
@@ -602,11 +672,18 @@ impl KeyProxy {
     /// stale owner cannot revoke the token a newer agent of the same session holds.
     pub fn revoke_grant(&self, session_id: &SessionId, grant: &SessionGrant) {
         let h = hash(&grant.token);
-        let mut store = self.store();
-        if store.by_session.get(session_id) == Some(&h) {
-            store.by_session.remove(session_id);
+        let removed_current = {
+            let mut store = self.store();
+            let current = store.by_session.get(session_id) == Some(&h);
+            if current {
+                store.by_session.remove(session_id);
+            }
+            store.grants.remove(&h);
+            current
+        };
+        if removed_current && let Some(pools) = &self.inner.pools {
+            pools.forget_session(session_id);
         }
-        store.grants.remove(&h);
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, GrantStore> {
@@ -754,7 +831,7 @@ fn safe_rest(rest: &str) -> bool {
         let bad_byte = decoded
             .iter()
             .chain(seg.as_bytes())
-            .any(|&c| c <= 0x20 || c == 0x7f || matches!(c, b'?' | b'#' | b'\\' | b'/'));
+            .any(|&c| c <= 0x20 || c == 0x7f || matches!(c, b'?' | b'#' | b'\\' | b'/' | b';'));
         !bad_byte && decoded != b"." && decoded != b".."
     })
 }
@@ -1031,6 +1108,9 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
                 error = %e.without_url(),
                 "upstream request failed"
             );
+            if e.is_connect() {
+                settle_rejected(charge).await;
+            }
             return error(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
@@ -1265,9 +1345,15 @@ async fn forward_pooled(
                         "pooled upstream request failed"
                     );
                     router.report(&lease, Outcome::transport());
-                    maybe_ran = true;
+                    if !e.is_connect() {
+                        maybe_ran = true;
+                    }
                     if lease.strict {
-                        drop(charge);
+                        if !maybe_ran {
+                            settle_rejected(charge).await;
+                        } else {
+                            drop(charge);
+                        }
                         return error(StatusCode::BAD_GATEWAY, "upstream request failed");
                     }
                     continue 'accounts;
@@ -1333,8 +1419,12 @@ async fn forward_pooled(
     match last {
         Some((reply, lease)) => stream_back(reply, (guard, lease), charge).await,
         None => {
-            // Only transport failures: a model may have run, so the hold stays unverified.
-            drop(charge);
+            if !maybe_ran {
+                settle_rejected(charge).await;
+            } else {
+                // Only non-connect transport failures: a model may have run, so the hold stays unverified.
+                drop(charge);
+            }
             error(StatusCode::BAD_GATEWAY, "upstream request failed")
         }
     }
