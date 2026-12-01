@@ -13,18 +13,23 @@
 //! - On exit the shell asks it to stop (SIGTERM on Unix) and kills it if it lingers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Profile id (and keychain entry) of the local server.
 pub const LOCAL_PROFILE_ID: &str = "local";
 /// The client-facing API version this shell speaks (`/healthz` `api`).
 pub const SUPPORTED_API: u32 = 1;
+/// Maximum number of local server log lines retained in memory.
+pub const MAX_LOG_LINES: usize = 200;
+const MAX_LOG_LINE_CHARS: usize = 1024;
+const REDACT_PREFIXES: &[&str] = &["omt_", "omj_", "omag_"];
 const READY_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// The `OM_READY` line's payload.
@@ -53,6 +58,75 @@ pub fn parse_ready_line(line: &str) -> Option<Ready> {
     serde_json::from_str(json).ok()
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_token_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+/// Redacts bearer, join, and agent tokens (`omt_`, `omj_`, `omag_`) from a log line.
+pub fn redact_tokens(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        let matched = if prev_ok {
+            REDACT_PREFIXES
+                .iter()
+                .copied()
+                .find(|prefix| bytes[i..].starts_with(prefix.as_bytes()))
+        } else {
+            None
+        };
+
+        if let Some(prefix) = matched {
+            let body_start = i + prefix.len();
+            let mut end = body_start;
+            while end < bytes.len() && is_token_body_byte(bytes[end]) {
+                end += 1;
+            }
+            while end > body_start && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            if end > body_start {
+                out.push_str(&line[copied..i]);
+                out.push_str(prefix);
+                out.push_str("[REDACTED]");
+                copied = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&line[copied..]);
+    out
+}
+
+fn push_log_line(logs: &Mutex<VecDeque<String>>, stream: &str, raw: &str) {
+    let redacted = redact_tokens(raw);
+    let truncated: String = redacted.chars().take(MAX_LOG_LINE_CHARS).collect();
+    let entry = format!("[{stream}] {truncated}");
+    let mut buf = logs.lock().unwrap_or_else(|e| e.into_inner());
+    while buf.len() >= MAX_LOG_LINES {
+        buf.pop_front();
+    }
+    buf.push_back(entry);
+}
+
+/// Ensures `<data_root>/server` exists with private permissions (`0700` on Unix) and returns it.
+pub fn ensure_server_data_dir(data_root: &Path) -> Result<PathBuf, String> {
+    let data_dir = data_root.join("server");
+    create_private_dir(&data_dir)?;
+    Ok(data_dir)
+}
+
 /// The `om-server` next to the shell's own executable (where Tauri puts an `externalBin`),
 /// or `OM_SERVER_BIN` during development.
 pub fn server_binary() -> Option<PathBuf> {
@@ -71,10 +145,11 @@ struct Running {
     info: LocalServerInfo,
 }
 
-/// The local server's process, if it runs.
+/// The local server's process, if it runs, plus a bounded ring buffer of recent logs.
 #[derive(Default)]
 pub struct LocalServer {
     running: Mutex<Option<Running>>,
+    logs: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl LocalServer {
@@ -96,8 +171,7 @@ impl LocalServer {
         let binary = server_binary().ok_or_else(|| {
             "this build has no bundled om-server (set OM_SERVER_BIN during development)".to_string()
         })?;
-        let data_dir = data_root.join("server");
-        create_private_dir(&data_dir)?;
+        let data_dir = ensure_server_data_dir(data_root)?;
         let token_file = data_root.join("owner.token");
         // Clear any leftover bootstrap token file before a brand-new database initializes
         // so `om-server`'s exclusive `create_new` write cannot fail.
@@ -115,7 +189,7 @@ impl LocalServer {
             .env("OM_ALLOW_DIRECT_SANDBOX", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         #[cfg(debug_assertions)]
         if std::env::var_os("OM_CORS_ORIGIN").is_none() {
             cmd.env("OM_CORS_ORIGIN", "http://127.0.0.1:5173");
@@ -130,9 +204,10 @@ impl LocalServer {
             .spawn()
             .map_err(|e| format!("failed to start {}: {e}", binary.display()))?;
 
-        // Drain stdout for the life of the process (a full pipe would stall the server),
-        // handing the OM_READY line over once.
+        // Drain stdout and stderr for the life of the process (a full pipe would stall the
+        // server), handing the OM_READY line over once and buffering redacted log lines.
         let stdout = child.stdout.take().expect("stdout is piped");
+        let stdout_logs = Arc::clone(&self.logs);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut tx = Some(tx);
@@ -143,8 +218,18 @@ impl LocalServer {
                         let _ = tx.send(ready);
                     }
                 } else {
-                    println!("[om-server] {line}");
+                    push_log_line(&stdout_logs, "stdout", &line);
+                    println!("[om-server] {}", redact_tokens(&line));
                 }
+            }
+        });
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let stderr_logs = Arc::clone(&self.logs);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                push_log_line(&stderr_logs, "stderr", &line);
+                eprintln!("[om-server] {}", redact_tokens(&line));
             }
         });
         let ready = match wait_ready(&rx, &mut child) {
@@ -217,6 +302,29 @@ impl LocalServer {
         let _ = r.child.kill();
         let _ = r.child.wait();
     }
+
+    /// Stops any currently running local server cleanly and starts a fresh instance.
+    pub fn restart(
+        &self,
+        data_root: &Path,
+        save_token: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<LocalServerInfo, String> {
+        self.stop();
+        self.start(data_root, save_token)
+    }
+
+    /// Returns up to `limit` most recent captured server log lines in chronological order.
+    /// Passing `0` returns all buffered lines (up to [`MAX_LOG_LINES`]).
+    pub fn read_logs(&self, limit: usize) -> Vec<String> {
+        let buf = self.logs.lock().unwrap_or_else(|e| e.into_inner());
+        let take = if limit == 0 {
+            buf.len()
+        } else {
+            limit.min(buf.len())
+        };
+        let skip = buf.len().saturating_sub(take);
+        buf.iter().skip(skip).cloned().collect()
+    }
 }
 
 fn wait_ready(rx: &mpsc::Receiver<Ready>, child: &mut Child) -> Result<Ready, String> {
@@ -276,6 +384,44 @@ mod tests {
         assert_eq!(parse_ready_line("OM_READY not json"), None);
     }
 
+    #[test]
+    fn redacts_bearer_join_and_agent_tokens() {
+        let bearer = redact_tokens("Authorization: Bearer omt_abc123_XYZ-9");
+        assert_eq!(bearer, "Authorization: Bearer omt_[REDACTED]");
+
+        let jwt = redact_tokens("join=omj_head.body.sig. done");
+        assert_eq!(jwt, "join=omj_[REDACTED]. done");
+
+        let multi = redact_tokens("中文 agent omag_0123456789 和 omt_secret99");
+        assert_eq!(multi, "中文 agent omag_[REDACTED] 和 omt_[REDACTED]");
+
+        let kept = redact_tokens("prefix_omt_kept bare omt_ nothing");
+        assert_eq!(kept, "prefix_omt_kept bare omt_ nothing");
+    }
+
+    #[test]
+    fn log_ring_buffer_caps_at_200_and_redacts() {
+        let server = LocalServer::default();
+        for i in 0..225 {
+            let raw = format!("line {i} token=omt_secret_{i}");
+            push_log_line(&server.logs, "stdout", &raw);
+        }
+        let all = server.read_logs(0);
+        assert_eq!(all.len(), MAX_LOG_LINES);
+        assert_eq!(all[0], "[stdout] line 25 token=omt_[REDACTED]");
+        assert_eq!(all[199], "[stdout] line 224 token=omt_[REDACTED]");
+
+        let tail = server.read_logs(3);
+        assert_eq!(
+            tail,
+            vec![
+                "[stdout] line 222 token=omt_[REDACTED]",
+                "[stdout] line 223 token=omt_[REDACTED]",
+                "[stdout] line 224 token=omt_[REDACTED]",
+            ]
+        );
+    }
+
     /// Runs a stand-in server script: prints a log line, the ready line, writes the
     /// token file and stays up until stopped.
     #[cfg(unix)]
@@ -315,6 +461,11 @@ mod tests {
             .start(dir.path(), |_| panic!("no new token"))
             .unwrap();
         assert_eq!(again.server_url, info.server_url);
+        assert!(server.status().is_some());
+        let logs = server.read_logs(10);
+        assert!(logs.iter().any(|l| l == "[stdout] starting"));
+        let restarted = server.restart(dir.path(), |_| Ok(())).unwrap();
+        assert_eq!(restarted.server_url, info.server_url);
         assert!(server.status().is_some());
         server.stop();
         assert!(server.status().is_none());
