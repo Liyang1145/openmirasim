@@ -1,25 +1,33 @@
 import {
-  ArrowLeft, ArrowUpRight, Bot, Cable, CalendarClock, ChartNoAxesColumnIncreasing, Check, ChevronRight, Columns3, FolderOpen, GitCompare, Hash, Inbox, Link2, ListTodo,
-  LogOut, Menu, MessageCircle, Moon, Plug, Plus, RefreshCw, Shield, SlidersHorizontal, Sun, TerminalSquare, Users, X,
+  ArrowLeft, ArrowUpRight, Bot, Cable, CalendarClock, ChartNoAxesColumnIncreasing, Check, ChevronRight, Columns3, FolderOpen, GitCompare, Hash, Inbox, LayoutGrid, Link2, ListTodo,
+  LogOut, Menu, MessageCircle, MessagesSquare, Moon, Plug, Plus, RefreshCw, Shield, SlidersHorizontal, Sun, TerminalSquare, UploadCloud, Users, X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MutableRefObject, type ReactNode } from "react";
+import type { BoardCard } from "../protocol/boardClient";
 import type { OpenMirasimClient } from "../protocol/client";
+import { formatBytes, type TeamFileRecord } from "../protocol/filesClient";
 import type { TeamClient, TeamMessage, TeamOverview, TeamRoom, TeamTask } from "../protocol/teamClient";
 import { roleCan, type HarnessDescriptor, type MemberRecord, type Principal, type SessionSummary, type WorkspaceSummary } from "../protocol/types";
+import { AgentDiscussionPanel } from "./AgentDiscussionPanel";
 import ArtifactsLibrary from "./ArtifactsLibrary";
 import AttentionInbox from "./AttentionInbox";
 import { TeamAutomations } from "./AutomationConsole";
 import { ExternalAgents } from "./ExternalAgents";
 import GitReview from "./GitReview";
 import IssuesBoard, { type IssueDraftSource } from "./IssuesBoard";
+import { QuickFileTransfer } from "./QuickFileTransfer";
 import { RoomConversation, type ThreadFocus } from "./RoomConversation";
 import { TeamAssistants } from "./TeamAssistants";
 import { TeamInvitations } from "./TeamInvitations";
+import { TeamKanban } from "./TeamKanban";
 import { TeamTasks } from "./TeamTasks";
 import UsagePlans from "./UsagePlans";
 
 const pages = {
   attention: { title: "待处理", icon: Inbox },
+  discussions: { title: "多 Agent 讨论", icon: MessagesSquare },
+  board: { title: "团队看板", icon: LayoutGrid },
+  files: { title: "快速传文件", icon: UploadCloud },
   tasks: { title: "任务看板", icon: Columns3 },
   issues: { title: "事项", icon: ListTodo },
   artifacts: { title: "产物库", icon: FolderOpen },
@@ -69,6 +77,10 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
   const [thread, setThread] = useState<ThreadFocus | undefined>();
   const [issueSource, setIssueSource] = useState<IssueDraftSource>();
   const [issueFocus, setIssueFocus] = useState<number>();
+  const [discussionDraft, setDiscussionDraft] = useState<{
+    topic?: string;
+    boardCardId?: string;
+  }>();
   const [navOpen, setNavOpen] = useState(false);
   const [adding, setAdding] = useState<"channel" | "direct" | null>(null);
   const [newName, setNewName] = useState("");
@@ -78,6 +90,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
   const [manual, setManual] = useState(0);
   const refresh = useCallback(() => setManual(n => n + 1), []);
   const clearIssueSource = useCallback(() => setIssueSource(undefined), []);
+  const clearDiscussionDraft = useCallback(() => setDiscussionDraft(undefined), []);
   const version = revision + manual;
   const manage = roleCan(principal.role, "manage_members");
   const canWrite = roleCan(principal.role, "prompt_session");
@@ -194,6 +207,22 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
   function openThread(room: string, id: string, title: string, messageId?: string) {
     selectRoom(room, { id, title, focusMessageId: messageId });
   }
+  function startDiscussionFromCard(card: BoardCard) {
+    const desc = card.description.trim();
+    setDiscussionDraft({
+      topic: desc ? `${card.title}\n${desc}` : card.title,
+      boardCardId: card.id,
+    });
+    selectView("discussions");
+  }
+  async function shareFileToRoom(targetRoomId: string, file: TeamFileRecord) {
+    const sizeText = formatBytes(file.size_bytes);
+    const noteLine = file.note.trim() ? `\n备注：${file.note.trim()}` : "";
+    const text = `分享文件：${file.filename}（${sizeText}，SHA-256 ${file.sha256.slice(0, 12)}）${noteLine}`;
+    await api.post(targetRoomId, { text });
+    refresh();
+  }
+  const filesClient = api.files ?? client.files;
   const roomLabel = room ? nameOf(room) : "";
   const roomType = room?.kind === "channel" ? "频道" : room?.kind === "direct" ? "私信" : "助手对话";
   const Icon = view !== "room" ? pages[view].icon
@@ -231,6 +260,9 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
             <Bot size={17} /><span>Mira Bot</span><ArrowUpRight size={13} />
           </button>}
           {pageButton("attention")}
+          {pageButton("discussions")}
+          {pageButton("board")}
+          {pageButton("files")}
           {pageButton("tasks")}
           {pageButton("issues")}
           {pageButton("artifacts")}
@@ -298,6 +330,18 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
         </div> : <div className="room-welcome"><h2>还没有频道</h2>{manage && <button className="btn" onClick={() => { setNavOpen(true); setAdding("channel"); }}>新建频道</button>}</div>)}
         {view === "tasks" && <div className="team-page-scroll"><TeamTasks api={api} tasks={tasks} memberId={principal.member_id} canWrite={canWrite} refresh={refresh}
           openSession={workSession} openThread={task => selectRoom(task.room_id, { id: task.thread_id, title: task.title })} /></div>}
+        {view === "discussions" && <div className="team-page-scroll"><AgentDiscussionPanel client={api.discussions}
+          assistants={space.assistants} rooms={space.rooms} revision={version} canWrite={canWrite}
+          initialTopic={discussionDraft?.topic} initialBoardCardId={discussionDraft?.boardCardId}
+          onClearInitial={clearDiscussionDraft} onOpenThread={(rid, tid, title) => openThread(rid, tid, title)}
+          onOpenSession={sid => void workSession(sid)} /></div>}
+        {view === "board" && <div className="team-page-scroll"><TeamKanban client={api.board} members={members}
+          assistants={space.assistants} sessions={sessions} revision={version} canWrite={canWrite} canAdmin={manage}
+          currentMemberId={principal.member_id} onOpenSession={sid => void workSession(sid)}
+          onStartDiscussion={startDiscussionFromCard} onOpenDiscussion={() => selectView("discussions")} /></div>}
+        {view === "files" && filesClient && <div className="team-page-scroll"><QuickFileTransfer client={filesClient}
+          members={members} sessions={sessions} rooms={space.rooms} revision={version} canWrite={canWrite} canAdmin={manage}
+          currentMemberId={principal.member_id} onShareToRoom={shareFileToRoom} onOpenSession={sid => void workSession(sid)} /></div>}
         {view === "attention" && <div className="team-page-scroll"><AttentionInbox key={principal.token_id} api={api}
           revision={version} onSession={workSession} onIssue={openIssue} onThread={openThread} onChange={onAttentionChange} /></div>}
         {view === "issues" && <div className="team-page-scroll"><IssuesBoard key={principal.token_id} api={api} principal={principal}

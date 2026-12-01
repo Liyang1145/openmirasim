@@ -697,8 +697,8 @@ async fn upload_file(
     }
     let session_id = non_empty_trimmed(query.session_id);
     if let Some(sid) = session_id.as_deref() {
-        db.visible_session(&SessionId::from(sid), &principal)
-            .await?;
+        let sid = SessionId::from(sid);
+        db.visible_session(&sid, &principal).await?;
     }
 
     let raw_name = headers
@@ -709,8 +709,10 @@ async fn upload_file(
         .or_else(|| non_empty_trimmed(query.filename))
         .unwrap_or_else(|| "upload.bin".to_owned());
     let filename = sanitize_filename(&raw_name);
-    let content_type =
-        normalize_content_type(headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()));
+    let raw_ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let content_type = normalize_content_type(raw_ct);
 
     let space_comp = safe_path_component(principal.space_id.as_str())?.to_owned();
     let file_id = uuid::Uuid::now_v7().to_string();
@@ -830,8 +832,14 @@ async fn download_file(
     let disp = HeaderValue::from_str(&disposition)
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\""));
     headers.insert(header::CONTENT_DISPOSITION, disp);
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     Ok((headers, Body::from(bytes)).into_response())
 }
 
@@ -938,7 +946,10 @@ mod tests {
             sanitize_filename(r"C:\Users\alice\Desktop\report final.pdf"),
             "report final.pdf"
         );
-        assert_eq!(sanitize_filename("  ...hidden\0\r\n  file.txt  "), "hidden file.txt");
+        assert_eq!(
+            sanitize_filename("  ...hidden\0\r\n  file.txt  "),
+            "hidden file.txt"
+        );
         assert_eq!(sanitize_filename("a   b\t\nc.png"), "a bc.png");
         assert_eq!(sanitize_filename("..."), "unnamed.bin");
         assert_eq!(sanitize_filename("/"), "unnamed.bin");
@@ -953,7 +964,10 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_utf8_and_preserves_plus() {
-        assert_eq!(percent_decode_utf8("%E8%AE%BE%E8%AE%A1%20a+b.png"), "设计 a+b.png");
+        assert_eq!(
+            percent_decode_utf8("%E8%AE%BE%E8%AE%A1%20a+b.png"),
+            "设计 a+b.png"
+        );
         assert_eq!(percent_decode_utf8("100%ZZ.txt"), "100%ZZ.txt");
     }
 
@@ -980,7 +994,10 @@ mod tests {
             "application/octet-stream",
             "",
         ] {
-            assert!(!is_safe_inline_mime(blocked), "expected blocked mime: {blocked}");
+            assert!(
+                !is_safe_inline_mime(blocked),
+                "expected blocked mime: {blocked}"
+            );
         }
     }
 
@@ -997,7 +1014,10 @@ mod tests {
 
     #[test]
     fn safe_target_subdir_rejects_traversal_and_git() {
-        assert_eq!(resolve_safe_target_subdir(None).unwrap(), PathBuf::from(".om-uploads"));
+        assert_eq!(
+            resolve_safe_target_subdir(None).unwrap(),
+            PathBuf::from(".om-uploads")
+        );
         assert_eq!(
             resolve_safe_target_subdir(Some("   ")).unwrap(),
             PathBuf::from(".om-uploads")

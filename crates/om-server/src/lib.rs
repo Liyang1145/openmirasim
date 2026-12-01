@@ -9,6 +9,7 @@ pub mod api;
 pub mod approval;
 pub mod auth;
 pub mod db;
+mod discussions;
 pub mod harness;
 pub mod orchestrator;
 pub mod proxy;

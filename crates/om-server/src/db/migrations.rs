@@ -528,4 +528,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ALTER TABLE subscription_pools ADD COLUMN session_affinity TEXT NOT NULL
         DEFAULT 'auto' CHECK (session_affinity IN ('auto', 'session', 'turn', 'off', 'strict'));
     "#,
+    // v22–v24: multi-agent discussions, team kanban board, and quick file transfer.
+    include_str!("migrations/discussions.sql"),
+    include_str!("migrations/board.sql"),
+    include_str!("migrations/files.sql"),
 ];

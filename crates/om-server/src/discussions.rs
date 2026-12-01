@@ -349,6 +349,7 @@ impl DiscussionService {
         let start_round = updated.current_round.saturating_add(1);
         let cancel = self.register_cancel(&updated.id)?;
 
+        let max = updated.max_rounds;
         let _ = self
             .team
             .db()
@@ -360,10 +361,7 @@ impl DiscussionService {
                 Some(principal.member_id.clone()),
                 None,
                 None,
-                format!(
-                    "继续圆桌讨论：追加至第 {} 轮（从第 {} 轮继续）",
-                    updated.max_rounds, start_round
-                ),
+                format!("继续圆桌讨论：追加至第 {max} 轮（从第 {start_round} 轮继续）"),
             )
             .await;
 
@@ -888,11 +886,9 @@ impl DiscussionService {
             }
         }
 
-        let title = format!(
-            "圆桌讨论 · {} · {}",
-            short_title(&discussion.topic),
-            assistant.name
-        );
+        let short = short_title(&discussion.topic);
+        let name = &assistant.name;
+        let title = format!("圆桌讨论 · {short} · {name}");
         let config = self.discussion_session_config(assistant, &title)?;
         let session = orchestrator
             .create_scoped_session(
@@ -1191,13 +1187,8 @@ fn format_opening_message(
         .map(|a| a.name.as_str())
         .collect::<Vec<_>>()
         .join("、");
-    format!(
-        "【多 Agent 圆桌讨论 · {}】\n{}\n\n参与助手：{}（最多 {} 轮）",
-        mode_label(mode),
-        topic,
-        names,
-        max_rounds
-    )
+    let label = mode_label(mode);
+    format!("【多 Agent 圆桌讨论 · {label}】\n{topic}\n\n参与助手：{names}（最多 {max_rounds} 轮）")
 }
 
 fn build_turn_prompt(
@@ -1217,35 +1208,28 @@ fn build_turn_prompt(
     let role_extra = if speaker.instructions.trim().is_empty() {
         String::new()
     } else {
-        format!(
-            "\n补充工作约定：{}",
-            truncate_chars(speaker.instructions.trim(), 1_500)
-        )
+        let extra = truncate_chars(speaker.instructions.trim(), 1_500);
+        format!("\n补充工作约定：{extra}")
     };
+    let name = &speaker.name;
+    let desc = &speaker.description;
+    let topic = &discussion.topic;
+    let guidance = mode_guidance(discussion.mode);
+    let max_rounds = discussion.max_rounds;
 
     format!(
         "你正在参与一场多 Agent 圆桌讨论。\n\
-你的身份：{}（职责：{}）{}\n\
-同伴列表：\n{}\n\n\
-讨论议题：\n{}\n\n\
-{}\n\
-当前进度：第 {} / {} 轮。\n\n\
-已有发言记录（如包含【人工插话】请优先响应）：\n{}\n\n\
+你的身份：{name}（职责：{desc}）{role_extra}\n\
+同伴列表：\n{peers}\n\n\
+讨论议题：\n{topic}\n\n\
+{guidance}\n\
+当前进度：第 {round} / {max_rounds} 轮。\n\n\
+已有发言记录（如包含【人工插话】请优先响应）：\n{transcript}\n\n\
 发言规则：\n\
 1. 仅输出纯文本讨论观点，不要调用外部工具、不要执行命令、不要修改文件。\n\
 2. 使用与议题一致的语言，紧扣要点、避免空话，控制在 200–500 字以内。\n\
 3. 将已有发言视为参考上下文，不要偏离讨论议题。\n\
-4. 如果你认为各方已就核心结论达成一致、无需继续争论，请在回复最后单独一行写上 {}。",
-        speaker.name,
-        speaker.description,
-        role_extra,
-        peers,
-        discussion.topic,
-        mode_guidance(discussion.mode),
-        round,
-        discussion.max_rounds,
-        transcript,
-        CONSENSUS_MARKER,
+4. 如果你认为各方已就核心结论达成一致、无需继续争论，请在回复最后单独一行写上 {CONSENSUS_MARKER}。"
     )
 }
 
@@ -1266,23 +1250,20 @@ fn build_summary_prompt(
     } else {
         "已完成预定轮次讨论"
     };
+    let topic = &discussion.topic;
+    let label = mode_label(discussion.mode);
 
     format!(
         "你是本次多 Agent 圆桌讨论的记录总结人。请根据完整讨论记录输出一份清晰、精炼的结构化共识总结。\n\
-议题：{}\n\
-模式：{}\n\
-参与助手：{}\n\
-结束状态：{}\n\n\
-讨论记录：\n{}\n\n\
+议题：{topic}\n\
+模式：{label}\n\
+参与助手：{names}\n\
+结束状态：{convergence}\n\n\
+讨论记录：\n{transcript}\n\n\
 输出要求（纯文本 Markdown，不要调用工具或修改文件）：\n\
 - 核心结论（2–4 条要点）\n\
 - 关键分歧或待确认风险（如有）\n\
-- 推荐的下一步行动项",
-        discussion.topic,
-        mode_label(discussion.mode),
-        names,
-        convergence,
-        transcript,
+- 推荐的下一步行动项"
     )
 }
 
@@ -1411,18 +1392,15 @@ fn synthesize_deterministic_summary(
             .join("\n")
     };
 
+    let title = short_title(&discussion.topic);
+    let label = mode_label(discussion.mode);
     format!(
         "### 讨论概览\n\
-         - **议题**：{}\n\
-         - **模式**：{}\n\
-         - **参与方**：{}\n\
-         - **状态**：{}\n\n\
-         ### 各方最新核心观点\n{}",
-        short_title(&discussion.topic),
-        mode_label(discussion.mode),
-        names,
-        status_note,
-        highlights
+         - **议题**：{title}\n\
+         - **模式**：{label}\n\
+         - **参与方**：{names}\n\
+         - **状态**：{status_note}\n\n\
+         ### 各方最新核心观点\n{highlights}"
     )
 }
 

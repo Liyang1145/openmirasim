@@ -1,3 +1,6 @@
+import type { BoardClient } from "./boardClient";
+import type { DiscussionsClient } from "./discussionsClient";
+import type { FilesClient } from "./filesClient";
 import type { TeamClient } from "./teamClient";
 import type {
   ApprovalDecision,
@@ -73,6 +76,9 @@ export interface OpenMirasimClient {
   readonly mode: "http" | "mock";
   readonly serverUrl: string;
   readonly team?: TeamClient;
+  readonly discussions?: DiscussionsClient;
+  readonly board?: BoardClient;
+  readonly files?: FilesClient;
 
   /** Verify token against the server and return server metadata. */
   connect(): Promise<ServerInfo>;

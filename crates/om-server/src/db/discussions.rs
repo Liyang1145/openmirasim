@@ -516,7 +516,7 @@ impl Db {
                 ))
                 .map_err(storage)?;
             let rows = stmt
-                .query_map([&discussion_id], turn_row)
+                .query_map([discussion_id.as_str()], turn_row)
                 .map_err(storage)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(storage)
         })
@@ -679,10 +679,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(
-            db.bump_discussion_max_rounds(&p.space_id, &created.id, 1, 12).await,
-            Err(CoreError::InvalidInput(_))
-        ));
+        let err = db
+            .bump_discussion_max_rounds(&p.space_id, &created.id, 1, 12)
+            .await;
+        assert!(matches!(err, Err(CoreError::InvalidInput(_))));
 
         db.update_discussion_progress(
             &p.space_id,
@@ -714,10 +714,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(matches!(
-            db.bump_discussion_max_rounds(&p.space_id, &created.id, 1, 12).await,
-            Err(CoreError::LimitExceeded(_))
-        ));
+        let err = db
+            .bump_discussion_max_rounds(&p.space_id, &created.id, 1, 12)
+            .await;
+        assert!(matches!(err, Err(CoreError::LimitExceeded(_))));
     }
 
     #[tokio::test]

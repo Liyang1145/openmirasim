@@ -278,9 +278,7 @@ fn card_row(row: &Row<'_>) -> rusqlite::Result<BoardCard> {
 
 fn load_card(conn: &Connection, space_id: &SpaceId, id: &str) -> CoreResult<BoardCard> {
     conn.query_row(
-        &format!(
-            "SELECT {CARD_COLUMNS} FROM team_board_cards WHERE space_id = ?1 AND id = ?2"
-        ),
+        &format!("SELECT {CARD_COLUMNS} FROM team_board_cards WHERE space_id = ?1 AND id = ?2"),
         params![space_id.as_str(), id],
         card_row,
     )
@@ -906,11 +904,19 @@ mod tests {
         let space_b = db.ensure_space("OtherSpace").await.unwrap();
 
         let card_a = db
-            .create_board_card(&space_a, &member, card_input("Space A Card", BoardColumn::Todo))
+            .create_board_card(
+                &space_a,
+                &member,
+                card_input("Space A Card", BoardColumn::Todo),
+            )
             .await
             .unwrap();
         let card_b = db
-            .create_board_card(&space_b, &member, card_input("Space B Card", BoardColumn::Todo))
+            .create_board_card(
+                &space_b,
+                &member,
+                card_input("Space B Card", BoardColumn::Todo),
+            )
             .await
             .unwrap();
 

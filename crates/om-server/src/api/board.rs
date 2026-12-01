@@ -26,7 +26,7 @@ const INLINE_READY_WAIT: Duration = Duration::from_millis(1_500);
 const BACKGROUND_READY_WAIT: Duration = Duration::from_secs(30);
 
 /// Mounts all `/team/board/*` routes onto the authenticated `/api/v1` router.
-pub fn router() -> Router<GatewayState> {
+pub(super) fn router() -> Router<GatewayState> {
     Router::new()
         .route("/team/board/cards", get(list_cards).post(create_card))
         .route(
@@ -67,9 +67,7 @@ async fn validate_card_references(
     if let Some(member_id) = assignee_member_id.map(str::trim).filter(|s| !s.is_empty()) {
         let member = db.get_member(&MemberId::from(member_id)).await?;
         if member.space_id != principal.space_id || !member.is_active() {
-            return Err(CoreError::InvalidInput(
-                "指派成员不属于当前空间或已停用".into(),
-            ));
+            return Err(CoreError::InvalidInput("指派成员不属于当前空间或已停用".into()));
         }
     }
     if let Some(assistant_id) = assignee_assistant_id
@@ -85,9 +83,7 @@ async fn validate_card_references(
         let sid = SessionId::from(sid);
         db.visible_session(&sid, principal).await?;
         if db.session_access(&sid, principal).await?.private {
-            return Err(CoreError::Forbidden(
-                "私有会话不能关联到空间看板卡片".into(),
-            ));
+            return Err(CoreError::Forbidden("私有会话不能关联到空间看板卡片".into()));
         }
     }
     Ok(())
@@ -135,14 +131,13 @@ async fn update_card(
 ) -> ApiResult<Json<BoardCard>> {
     gw.auth.require(&principal, Action::PromptSession)?;
     gw.team.ready().await?;
-    validate_card_references(
-        &gw,
-        &principal,
-        body.assignee_member_id.as_ref().and_then(Option::as_deref),
-        body.assignee_assistant_id.as_ref().and_then(Option::as_deref),
-        body.session_id.as_ref().and_then(Option::as_deref),
-    )
-    .await?;
+    let member_id = body.assignee_member_id.as_ref().and_then(Option::as_deref);
+    let assistant_id = body
+        .assignee_assistant_id
+        .as_ref()
+        .and_then(Option::as_deref);
+    let session_id = body.session_id.as_ref().and_then(Option::as_deref);
+    validate_card_references(&gw, &principal, member_id, assistant_id, session_id).await?;
     let card = gw
         .team
         .db()
@@ -178,9 +173,7 @@ async fn delete_card(
     gw.team.ready().await?;
     let card = gw.team.db().get_board_card(&principal.space_id, &id).await?;
     if card.created_by != principal.member_id.as_str() && !principal.can(Action::ManageMembers) {
-        return Err(
-            CoreError::Forbidden("仅卡片创建者或空间管理员可以删除此卡片".into()).into(),
-        );
+        return Err(CoreError::Forbidden("仅卡片创建者或空间管理员可以删除此卡片".into()).into());
     }
     gw.team
         .db()
@@ -324,16 +317,9 @@ fn build_delegation_prompt(
 ) -> String {
     let mut sections = Vec::new();
     if !assistant.instructions.trim().is_empty() {
-        sections.push(format!(
-            "助手职责与工作约定\n{}",
-            assistant.instructions.trim()
-        ));
+        sections.push(format!("助手职责与工作约定\n{}", assistant.instructions.trim()));
     }
-    let mut header = format!(
-        "看板任务：{}\n优先级：{}",
-        card.title,
-        card.priority.label()
-    );
+    let mut header = format!("看板任务：{}\n优先级：{}", card.title, card.priority.label());
     if !card.labels.is_empty() {
         header.push_str("\n标签：");
         header.push_str(&card.labels.join("、"));
