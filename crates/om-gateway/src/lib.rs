@@ -37,7 +37,7 @@ use futures::{SinkExt, StreamExt};
 use om_tunnel::{CLIENT_PATH, HOST_CONTROL_PATH, HOST_DATA_PATH, Open};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -89,6 +89,8 @@ struct Bucket {
 
 /// Addresses tracked before idle full buckets are swept.
 const MAX_TRACKED_ADDRESSES: usize = 10_000;
+/// Minimum interval between full rate-limiter table sweeps.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
 struct Host {
     generation: u64,
@@ -103,6 +105,7 @@ struct Inner {
     pending: HashMap<String, (String, oneshot::Sender<WebSocket>)>,
     next_generation: u64,
     clients: HashMap<IpAddr, Bucket>,
+    last_sweep: Option<Instant>,
 }
 
 /// Shared gateway state.
@@ -112,8 +115,46 @@ pub struct Gateway {
     inner: Arc<Mutex<Inner>>,
 }
 
+/// Collapses IPv6 clients to their `/64` prefix so a single consumer allocation cannot
+/// obtain unbounded independent per-`/128` buckets.
+fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                IpAddr::V4(mapped)
+            } else {
+                IpAddr::V6(Ipv6Addr::from(
+                    u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+                ))
+            }
+        }
+    }
+}
+
+/// Parses an address entry from `X-Forwarded-For`, tolerating optional `:port` or `[v6]:port`.
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let entry = raw.trim();
+    if let Ok(ip) = entry.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    entry.parse::<SocketAddr>().ok().map(|sa| sa.ip())
+}
+
 impl Gateway {
-    pub fn new(config: GatewayConfig) -> Self {
+    pub fn new(mut config: GatewayConfig) -> Self {
+        config.host_secret_digests = config
+            .host_secret_digests
+            .into_iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        config.client_ticket_digests = config
+            .client_ticket_digests
+            .into_iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
         Self {
             config: Arc::new(config),
             inner: Arc::default(),
@@ -134,30 +175,50 @@ impl Gateway {
     }
 
     /// The client's address: the socket's, or the proxy's `X-Forwarded-For` when trusted.
-    fn client_ip(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
+    /// Returns `Err` when `trust_forwarded_for` is enabled and the proxy header is malformed,
+    /// avoiding fallback to the reverse proxy's shared loopback bucket.
+    fn client_ip(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<SocketAddr>,
+    ) -> Result<Option<IpAddr>, &'static str> {
         if self.config.trust_forwarded_for
-            && let Some(ip) = headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit(',').next())
-                .and_then(|v| v.trim().parse().ok())
+            && let Some(last_header) = headers.get_all("x-forwarded-for").iter().next_back()
         {
-            return Some(ip);
+            let value = last_header
+                .to_str()
+                .map_err(|_| "malformed X-Forwarded-For header")?;
+            let last_entry = value
+                .rsplit(',')
+                .next()
+                .ok_or("malformed X-Forwarded-For header")?;
+            let ip = parse_forwarded_ip(last_entry).ok_or("malformed X-Forwarded-For header")?;
+            return Ok(Some(ip));
         }
-        peer.map(|p| p.ip())
+        Ok(peer.map(|p| p.ip()))
     }
 
     /// Takes one stream from `ip`'s budget, or says why not.
     fn admit(&self, ip: IpAddr) -> Result<ClientSlot, &'static str> {
+        let key = rate_limit_key(ip);
         let now = Instant::now();
         let per_minute = f64::from(self.config.client_streams_per_minute.max(1));
         let mut inner = self.lock();
-        if inner.clients.len() >= MAX_TRACKED_ADDRESSES {
+        if inner.clients.len() >= MAX_TRACKED_ADDRESSES
+            && !inner.clients.contains_key(&key)
+            && inner
+                .last_sweep
+                .is_none_or(|last| now.duration_since(last) >= SWEEP_INTERVAL)
+        {
             inner.clients.retain(|_, b| {
                 b.active > 0 || now.duration_since(b.last) < Duration::from_secs(60)
             });
+            inner.last_sweep = Some(now);
         }
-        let b = inner.clients.entry(ip).or_insert(Bucket {
+        if inner.clients.len() >= MAX_TRACKED_ADDRESSES && !inner.clients.contains_key(&key) {
+            return Err("too many distinct client addresses; retry shortly");
+        }
+        let b = inner.clients.entry(key).or_insert(Bucket {
             tokens: per_minute,
             last: now,
             active: 0,
@@ -175,7 +236,7 @@ impl Gateway {
         b.active += 1;
         Ok(ClientSlot {
             gw: self.clone(),
-            ip,
+            ip: key,
         })
     }
 
@@ -250,7 +311,9 @@ async fn host_control(
     if !valid_id(&q.host) {
         return (StatusCode::BAD_REQUEST, "invalid host id").into_response();
     }
-    ws.on_upgrade(move |socket| run_control(gw, q.host, socket))
+    ws.max_frame_size(4096)
+        .max_message_size(4096)
+        .on_upgrade(move |socket| run_control(gw, q.host, socket))
 }
 
 async fn run_control(gw: Gateway, host: String, socket: WebSocket) {
@@ -323,6 +386,28 @@ async fn host_data(
         })
 }
 
+/// One reserved host stream; releases its `pending` entry and decrements `Host.streams`
+/// (only if the host generation still matches) on drop — including if the client aborts
+/// the HTTP upgrade while waiting for the host to dial back.
+struct StreamSlot {
+    gw: Gateway,
+    host: String,
+    generation: u64,
+    stream: String,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut inner = self.gw.lock();
+        inner.pending.remove(&self.stream);
+        if let Some(h) = inner.hosts.get_mut(&self.host)
+            && h.generation == self.generation
+        {
+            h.streams = h.streams.saturating_sub(1);
+        }
+    }
+}
+
 async fn client(
     State(gw): State<Gateway>,
     Path(host): Path<String>,
@@ -330,6 +415,16 @@ async fn client(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let ip = match gw.client_ip(&headers, peer.map(|p| (p.0).0)) {
+        Ok(ip) => ip,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    // Rate-limit before ticket validation so an attacker cannot brute-force tickets unthrottled.
+    // An address we cannot tell (no connect info) shares one budget.
+    let slot = match gw.admit(ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))) {
+        Ok(slot) => slot,
+        Err(why) => return (StatusCode::TOO_MANY_REQUESTS, why).into_response(),
+    };
     if !gw.ticket_ok(&headers) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -337,14 +432,8 @@ async fn client(
         )
             .into_response();
     }
-    let ip = gw.client_ip(&headers, peer.map(|p| (p.0).0));
-    // An address we cannot tell (no connect info) shares one budget.
-    let slot = match gw.admit(ip.unwrap_or(IpAddr::from([0, 0, 0, 0]))) {
-        Ok(slot) => slot,
-        Err(why) => return (StatusCode::TOO_MANY_REQUESTS, why).into_response(),
-    };
     // Refuse before upgrading so a client learns at once that its server is away.
-    let (control, stream_id, rx) = {
+    let (control, stream_slot, rx) = {
         let mut inner = gw.lock();
         let max = gw.config.max_streams_per_host;
         let Some(h) = inner.hosts.get_mut(&host) else {
@@ -362,28 +451,43 @@ async fn client(
                 .into_response();
         }
         h.streams += 1;
+        let generation = h.generation;
         let control = h.control.clone();
         let stream_id = uuid::Uuid::now_v7().simple().to_string();
         let (tx, rx) = oneshot::channel();
         inner.pending.insert(stream_id.clone(), (host.clone(), tx));
-        (control, stream_id, rx)
+        let stream_slot = StreamSlot {
+            gw: gw.clone(),
+            host: host.clone(),
+            generation,
+            stream: stream_id,
+        };
+        (control, stream_slot, rx)
     };
     let open = serde_json::to_string(&Open {
-        open: stream_id.clone(),
+        open: stream_slot.stream.clone(),
     })
     .expect("serializable");
-    if control.send(open).await.is_err() {
-        release(&gw, &host, &stream_id);
-        return (
-            StatusCode::NOT_FOUND,
-            "that server is not connected to this gateway",
-        )
-            .into_response();
+    match tokio::time::timeout(OPEN_TIMEOUT, control.send(open)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                "that server is not connected to this gateway",
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                "the server control channel is congested",
+            )
+                .into_response();
+        }
     }
     let server = match tokio::time::timeout(OPEN_TIMEOUT, rx).await {
         Ok(Ok(socket)) => socket,
         _ => {
-            release(&gw, &host, &stream_id);
             return (
                 StatusCode::GATEWAY_TIMEOUT,
                 "the server did not open the stream",
@@ -395,17 +499,9 @@ async fn client(
         .max_message_size(MAX_FRAME)
         .on_upgrade(move |client| async move {
             let _slot = slot;
+            let _stream_slot = stream_slot;
             relay(client, server).await;
-            release(&gw, &host, &stream_id);
         })
-}
-
-fn release(gw: &Gateway, host: &str, stream: &str) {
-    let mut inner = gw.lock();
-    inner.pending.remove(stream);
-    if let Some(h) = inner.hosts.get_mut(host) {
-        h.streams = h.streams.saturating_sub(1);
-    }
 }
 
 /// Pipes binary frames both ways until either side closes, pinging both so proxies keep

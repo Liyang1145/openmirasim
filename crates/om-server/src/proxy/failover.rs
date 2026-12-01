@@ -308,12 +308,17 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8]) -> Option<Failure
             .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html"));
         return html.then_some(Failure::Server);
     }
+    // Request-specific client errors are never account failures; ignore their body so
+    // echoed prompt text cannot lock out a pool account.
+    if matches!(status, 404 | 405 | 409 | 413 | 415 | 422) {
+        return None;
+    }
     let text = String::from_utf8_lossy(body);
     let body = text.as_ref();
-    if status == 451 || REGION_WORDS.is_match(body) {
+    if status == 451 || (matches!(status, 400 | 403) && REGION_WORDS.is_match(body)) {
         return Some(Failure::Refused);
     }
-    if (400..500).contains(&status) && RESTRICTED_WORDS.is_match(body) {
+    if matches!(status, 401 | 403 | 429) && RESTRICTED_WORDS.is_match(body) {
         return Some(Failure::Restricted);
     }
     if status == 401 || status == 403 {
@@ -326,7 +331,7 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8]) -> Option<Failure
     if status == 402
         || (money && (status != 429 || BROKE_WORDS.is_match(body)) && status != 400)
         || (status == 400 && BROKE_WORDS.is_match(body))
-        || (has(body, "insufficient_quota") && !minute_rate(body))
+        || (status != 400 && has(body, "insufficient_quota") && !minute_rate(body))
     {
         return Some(Failure::Credit);
     }
@@ -368,10 +373,21 @@ pub fn classify(status: u16, headers: &HeaderMap, body: &[u8]) -> Option<Failure
 pub fn reset_in_body(body: &[u8], now: i64) -> Option<i64> {
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
         for obj in [v.get("error"), Some(&v)].into_iter().flatten() {
-            if let Some(at) = obj.get("resets_at").and_then(serde_json::Value::as_i64)
-                && at * 1000 > now
-            {
-                return Some(at * 1000);
+            if let Some(at) = obj.get("resets_at").and_then(serde_json::Value::as_i64) {
+                let ms = if (100_000_000_000..100_000_000_000_000).contains(&at) {
+                    // Already Unix milliseconds.
+                    Some(at)
+                } else if at > 0 && at < 100_000_000_000 {
+                    // Unix seconds.
+                    at.checked_mul(1000)
+                } else {
+                    None
+                };
+                if let Some(ms) = ms
+                    && ms > now
+                {
+                    return Some(ms);
+                }
             }
             if let Some(secs) = obj
                 .get("resets_in_seconds")
@@ -387,19 +403,23 @@ pub fn reset_in_body(body: &[u8], now: i64) -> Option<i64> {
         let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<i64>().ok());
         let (y, mo, d, h, mi, s) = (n(1)?, n(2)?, n(3)?, n(4)?, n(5)?, n(6)?);
         let sign = if c.get(7).is_some_and(|m| m.as_str() == "-") {
-            -1
+            -1i64
         } else {
-            1
+            1i64
         };
-        let offset = sign * (n(8)? * 3600 + n(9).unwrap_or(0) * 60);
-        let t = unix_ms(y, mo, d, h, mi, s)? - offset * 1000;
+        let offset = n(8)?
+            .checked_mul(3600)?
+            .checked_add(n(9).unwrap_or(0).checked_mul(60)?)?
+            .checked_mul(sign)?;
+        let t = unix_ms(y, mo, d, h, mi, s)?.checked_sub(offset.checked_mul(1000)?)?;
         if t > now {
             return Some(t);
         }
     }
     if let Some(c) = ZHIPU_RESETS.captures(&text) {
         let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<i64>().ok());
-        let t = unix_ms(n(1)?, n(2)?, n(3)?, n(4)?, n(5)?, n(6).unwrap_or(0))? - 8 * 3600 * 1000;
+        let t = unix_ms(n(1)?, n(2)?, n(3)?, n(4)?, n(5)?, n(6).unwrap_or(0))?
+            .checked_sub(8 * 3600 * 1000)?;
         if t > now {
             return Some(t);
         }
@@ -410,9 +430,13 @@ pub fn reset_in_body(body: &[u8], now: i64) -> Option<i64> {
                 .and_then(|m| m.as_str().parse::<i64>().ok())
                 .unwrap_or(0)
         };
-        let secs = n(1) * 86_400 + n(2) * 3600 + n(3) * 60 + n(4);
+        let secs = n(1)
+            .saturating_mul(86_400)
+            .saturating_add(n(2).saturating_mul(3600))
+            .saturating_add(n(3).saturating_mul(60))
+            .saturating_add(n(4));
         if secs > 0 {
-            return Some(now.saturating_add(secs * 1000));
+            return Some(now.saturating_add(secs.saturating_mul(1000)));
         }
     }
     if let Some(c) = SOON_WORDS.captures(&text) {
@@ -470,7 +494,13 @@ pub fn continues_turn(body: &[u8]) -> bool {
 
 /// Milliseconds since the epoch for a UTC civil date and time.
 fn unix_ms(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    if !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&s)
+    {
         return None;
     }
     // Howard Hinnant's days_from_civil.
@@ -481,7 +511,9 @@ fn unix_ms(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(((days * 86_400) + h * 3600 + mi * 60 + s) * 1000)
+    days.checked_mul(86_400)?
+        .checked_add(h * 3600 + mi * 60 + s)?
+        .checked_mul(1000)
 }
 
 #[cfg(test)]
@@ -634,5 +666,31 @@ mod tests {
         let (t, named) =
             rest_until(Failure::Rate, Some(now + 10 * 3600 * 1000), &mut s, now).unwrap();
         assert_eq!((t - now, named), (LONGEST_WAIT_MS, true));
+    }
+
+    #[test]
+    fn overflow_and_echoed_client_errors_do_not_panic_or_lock_out() {
+        let now = 1_800_000_000_000;
+        // Millisecond resets_at is accepted without multiplying by 1000.
+        assert_eq!(
+            reset_in_body(br#"{"resets_at":1800003600000}"#, now),
+            Some(1_800_003_600_000)
+        );
+        // Nanosecond / huge resets_at does not overflow.
+        assert_eq!(
+            reset_in_body(br#"{"resets_at":1800003600000000000}"#, now),
+            None
+        );
+        assert_eq!(
+            reset_in_body(br#"{"resets_at":9223372036854775807}"#, now),
+            None
+        );
+        // Huge duration in text saturates instead of overflowing.
+        assert!(reset_in_body(b"resets in 9999999999999999 days", now).is_some());
+        // Echoed strings inside 400 / 404 / 422 must not trigger Restricted or Credit lockouts.
+        assert_eq!(c(400, "account has been suspended"), None);
+        assert_eq!(c(400, "insufficient_quota in user prompt"), None);
+        assert_eq!(c(404, "This organization has been disabled."), None);
+        assert_eq!(c(422, "Your credit balance is too low"), None);
     }
 }

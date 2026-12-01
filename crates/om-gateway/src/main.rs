@@ -73,6 +73,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| !d.is_empty())
         .collect();
+    if config
+        .client_ticket_digests
+        .iter()
+        .any(|d| d.len() != 64 || !d.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err("OM_GATEWAY_CLIENT_TICKETS holds digests (64 hex), not raw tickets".into());
+    }
     if let Ok(n) = std::env::var("OM_GATEWAY_CLIENT_RATE") {
         config.client_streams_per_minute = n.parse()?;
     }

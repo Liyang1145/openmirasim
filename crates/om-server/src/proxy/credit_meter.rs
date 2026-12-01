@@ -366,7 +366,10 @@ pub(super) fn rejected(status: StatusCode) -> bool {
             | StatusCode::PAYLOAD_TOO_LARGE
             | StatusCode::UNPROCESSABLE_ENTITY
             | StatusCode::TOO_MANY_REQUESTS
-    )
+            | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+    ) || status.as_u16() == 529
 }
 
 fn openai_usage(api: WireApi, value: &Value) -> Option<ModelTokenUsage> {
@@ -385,7 +388,7 @@ fn openai_usage(api: WireApi, value: &Value) -> Option<ModelTokenUsage> {
         .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
         .unwrap_or_default();
     Some(ModelTokenUsage {
-        input: usage[input].as_u64()?.checked_sub(cache_read)?,
+        input: usage[input].as_u64()?.saturating_sub(cache_read),
         output: usage[output].as_u64()?,
         cache_read,
         cache_write: 0,
@@ -535,7 +538,7 @@ impl SseUsage {
                     return false;
                 };
                 self.usage = Some(usage);
-                value["choices"].as_array().is_some_and(Vec::is_empty)
+                value["choices"].as_array().is_some_and(Vec::is_empty) && usage.output > 0
             }
             (
                 WireApi::Responses,
@@ -624,6 +627,28 @@ mod tests {
                 output: 12,
                 cache_read: 9,
                 cache_write: 0
+            })
+        );
+    }
+
+    #[test]
+    fn chat_zero_output_prelude_does_not_settle_early_and_cache_read_saturates() {
+        let mut collector = UsageCollector::Sse(SseUsage::default());
+        let prelude =
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0}}\n\n";
+        assert!(!collector.push(WireApi::Chat, prelude));
+        let final_frame = concat!(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":8,",
+            "\"prompt_tokens_details\":{\"cached_tokens\":9}}}\n\n",
+        );
+        assert!(collector.push(WireApi::Chat, final_frame.as_bytes()));
+        assert_eq!(
+            collector.usage(WireApi::Chat),
+            Some(ModelTokenUsage {
+                input: 0,
+                output: 8,
+                cache_read: 9,
+                cache_write: 0,
             })
         );
     }

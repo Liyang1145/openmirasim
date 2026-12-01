@@ -53,6 +53,8 @@ pub const WINDOW_MS: i64 = 5 * 3600 * 1000;
 const MAX_COOLDOWN_MS: i64 = 7 * 24 * 3600 * 1000;
 /// Sticky entries kept before stale ones are swept.
 const MAX_STICKY: usize = 4096;
+/// Longest allowed sticky TTL (24 hours).
+const MAX_STICKY_TTL_SECS: u32 = 86_400;
 /// Successful requests between two saves of an account's counters.
 const SAVE_EVERY: u32 = 20;
 
@@ -67,6 +69,8 @@ pub struct PoolRouterConfig {
     pub manual_switch_cooldown: Duration,
     /// Accounts one request may try before the proxy answers with the last failure.
     pub max_attempts: usize,
+    /// Allow loopback and plain-HTTP relay/egress targets (tests only; disabled by default).
+    pub allow_loopback_targets: bool,
 }
 
 impl Default for PoolRouterConfig {
@@ -76,6 +80,7 @@ impl Default for PoolRouterConfig {
             default_drain: Duration::from_secs(15 * 60),
             manual_switch_cooldown: Duration::from_secs(3600),
             max_attempts: 4,
+            allow_loopback_targets: false,
         }
     }
 }
@@ -122,6 +127,8 @@ struct AccountRt {
     /// Why it rests and whether the upstream named the time (a guessed rest of a
     /// transient kind may be probed early when nothing else can answer).
     rest: Option<(Failure, bool)>,
+    /// Whether this guessed rest window has already been probed once.
+    probed: bool,
     /// Places a rate-limited account behind the others (`RateLimitPlacement::ToBack`);
     /// 0 keeps its own place.
     requeue: u64,
@@ -135,6 +142,7 @@ impl AccountRt {
                 self.state = PoolAccountState::Ready;
                 self.window_used_pct = None;
                 self.rest = None;
+                self.probed = false;
                 true
             }
             _ => false,
@@ -216,8 +224,10 @@ fn stick_to(
 ) {
     if map.len() >= MAX_STICKY && !map.contains_key(&key) {
         map.retain(|_, s| s.expires > now);
-        if map.len() >= MAX_STICKY {
-            return;
+        if map.len() >= MAX_STICKY
+            && let Some(oldest) = map.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
         }
     }
     map.insert(key, stick);
@@ -465,6 +475,7 @@ impl PoolRouter {
                         unsaved: 0,
                         strikes: old.as_ref().map(|o| o.strikes).unwrap_or_default(),
                         rest: None,
+                        probed: false,
                         requeue: old.as_ref().map_or(0, |o| o.requeue),
                         summary: stored.summary,
                         ciphertext: stored.secret_ciphertext,
@@ -551,6 +562,12 @@ impl PoolRouter {
             .map(|p| p.pool.id.clone())
     }
 
+    /// Removes sticky affinity entries for a session that ended or had its grant revoked.
+    pub fn forget_session(&self, session_id: &SessionId) {
+        let mut st = self.lock();
+        st.sticky.retain(|(_, s), _| s != session_id);
+    }
+
     /// Leases an account of `pool_id` (or of its fallbacks) for one request, skipping
     /// `excluded` accounts (those already tried for this request).
     pub fn acquire(
@@ -629,6 +646,11 @@ impl PoolRouter {
                 })
             {
                 let a = &mut rt.accounts[i];
+                if a.saturated() {
+                    drop(st);
+                    self.persist(recovered);
+                    return Err(AcquireError::Busy);
+                }
                 a.in_flight += 1;
                 a.last_used_at = Some(now);
                 let lease = PoolLease {
@@ -751,6 +773,7 @@ impl PoolRouter {
                 a.summary.enabled
                     && a.secret.is_some()
                     && a.in_flight == 0
+                    && !a.probed
                     && !excluded.contains(&a.summary.id)
                     && matches!(
                         a.rest,
@@ -769,6 +792,7 @@ impl PoolRouter {
             && let Some(rt) = st.pools.get_mut(&pid)
         {
             let a = &mut rt.accounts[i];
+            a.probed = true;
             a.in_flight += 1;
             a.last_used_at = Some(now);
             let lease = PoolLease {
@@ -844,9 +868,13 @@ impl PoolRouter {
                 headers,
                 body,
             } => {
-                let stated = headers
-                    .and_then(|h| reset_at(h, now))
-                    .or_else(|| failover::reset_in_body(body, now));
+                // Never extract a named reset timestamp from a 400 body, which may echo
+                // caller-controlled prompt text.
+                let stated = headers.and_then(|h| reset_at(h, now)).or_else(|| {
+                    (status != 400)
+                        .then(|| failover::reset_in_body(body, now))
+                        .flatten()
+                });
                 let Some((until, named)) =
                     failover::rest_until(failure, stated, &mut a.strikes, now)
                 else {
@@ -875,6 +903,7 @@ impl PoolRouter {
                     return;
                 }
                 a.strikes = Strikes::default();
+                a.probed = false;
                 // A probed account that answered is back before its guessed rest ends.
                 if matches!(a.rest, Some((_, false)))
                     && matches!(a.state, PoolAccountState::Exhausted { .. })
@@ -1075,6 +1104,12 @@ impl PoolRouter {
                 req.provider
             )));
         }
+        let sticky_ttl_secs = req.sticky_ttl_secs.unwrap_or(DEFAULT_STICKY_TTL_SECS);
+        if sticky_ttl_secs > MAX_STICKY_TTL_SECS {
+            return Err(CoreError::InvalidInput(format!(
+                "sticky_ttl_secs must be at most {MAX_STICKY_TTL_SECS}"
+            )));
+        }
         let now = now_ms();
         let pool = SubscriptionPool {
             id: PoolId::new(),
@@ -1085,7 +1120,7 @@ impl PoolRouter {
             drain_threshold_pct: req
                 .drain_threshold_pct
                 .unwrap_or(DEFAULT_DRAIN_THRESHOLD_PCT),
-            sticky_ttl_secs: req.sticky_ttl_secs.unwrap_or(DEFAULT_STICKY_TTL_SECS),
+            sticky_ttl_secs,
             rate_limit_placement: req.rate_limit_placement.unwrap_or_default(),
             session_affinity: req.session_affinity.unwrap_or_default(),
             fallback_pool_id: req.fallback_pool_id,
@@ -1105,6 +1140,13 @@ impl PoolRouter {
         mut req: UpdatePoolRequest,
         auth: Authorize,
     ) -> CoreResult<SubscriptionPoolDetail> {
+        if let Some(ttl) = req.sticky_ttl_secs
+            && ttl > MAX_STICKY_TTL_SECS
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "sticky_ttl_secs must be at most {MAX_STICKY_TTL_SECS}"
+            )));
+        }
         req.name = req.name.map(|n| n.trim().to_owned());
         let pool = self.db.update_pool(pool_id, req, auth).await?;
         self.reload_space(&pool.space_id).await?;
@@ -1116,10 +1158,10 @@ impl PoolRouter {
         self.reload_space(&pool.space_id).await
     }
 
-    fn validate_egress(url: &str) -> CoreResult<()> {
+    fn validate_egress(&self, url: &str) -> CoreResult<()> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|e| CoreError::InvalidInput(format!("egress_proxy_url: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "socks5h" | "socks5")
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5h")
             || parsed.host_str().is_none()
             || parsed.query().is_some()
             || parsed.fragment().is_some()
@@ -1128,6 +1170,7 @@ impl PoolRouter {
                 "egress_proxy_url must be an http, https or socks5h URL with a host".into(),
             ));
         }
+        super::validate_proxy_target_host(&parsed, self.config.allow_loopback_targets)?;
         reqwest::Proxy::all(url).map_err(|_| {
             CoreError::InvalidInput("egress_proxy_url is not a usable proxy".into())
         })?;
@@ -1164,12 +1207,16 @@ impl PoolRouter {
             ));
         }
         let base = match (req.kind, &req.upstream_base_url) {
-            (PoolAccountKind::ExternalRelay, Some(u)) => Some(
-                super::parse_upstream_base(u)?
-                    .as_str()
-                    .trim_end_matches('/')
-                    .to_owned(),
-            ),
+            (PoolAccountKind::ExternalRelay, Some(u)) => {
+                let parsed = super::parse_upstream_base(u)?;
+                super::validate_proxy_target_host(&parsed, self.config.allow_loopback_targets)?;
+                if !self.config.allow_loopback_targets && parsed.scheme() != "https" {
+                    return Err(CoreError::InvalidInput(
+                        "external relay upstream_base_url must use https".into(),
+                    ));
+                }
+                Some(parsed.as_str().trim_end_matches('/').to_owned())
+            }
             (PoolAccountKind::ExternalRelay, None) => {
                 return Err(CoreError::InvalidInput(
                     "an external relay needs upstream_base_url".into(),
@@ -1185,7 +1232,7 @@ impl PoolRouter {
         };
         let egress = req.egress_proxy_url.filter(|u| !u.trim().is_empty());
         if let Some(e) = &egress {
-            Self::validate_egress(e)?;
+            self.validate_egress(e)?;
         }
         let id = PoolAccountId::new();
         let now = now_ms();
@@ -1256,7 +1303,7 @@ impl PoolRouter {
             let egress = match &req.egress_proxy_url {
                 Some(e) if e.trim().is_empty() => None,
                 Some(e) => {
-                    Self::validate_egress(e)?;
+                    self.validate_egress(e)?;
                     Some(e.clone())
                 }
                 None => current.as_ref().and_then(|c| c.egress_proxy_url.clone()),
@@ -1385,11 +1432,21 @@ impl PoolRouter {
                 .iter_mut()
                 .find(|a| &a.summary.id == account_id)
                 .ok_or_else(|| CoreError::NotFound(format!("pool account {account_id}")))?;
-            a.state = state(now);
+            let next_state = state(now);
+            if next_state == PoolAccountState::Ready && a.secret.is_none() {
+                return Err(CoreError::InvalidInput(
+                    "cannot reset an account whose credential cannot be decrypted".into(),
+                ));
+            }
+            a.state = next_state;
             if a.state == PoolAccountState::Ready {
                 a.window_used_pct = None;
                 a.requests_in_window = 0;
                 a.window_started_at = None;
+                a.strikes = Strikes::default();
+                a.rest = None;
+                a.requeue = 0;
+                a.probed = false;
             }
             let save = a.stored_state();
             let until = a.state.until();

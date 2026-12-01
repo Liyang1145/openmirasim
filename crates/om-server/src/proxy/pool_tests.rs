@@ -443,7 +443,11 @@ async fn fallback_pool_takes_over_when_primary_is_out() {
 
 #[tokio::test]
 async fn relay_accounts_use_their_own_base_url() {
-    let fx = setup().await;
+    let fx = setup_with(PoolRouterConfig {
+        allow_loopback_targets: true,
+        ..PoolRouterConfig::default()
+    })
+    .await;
     let (relay_url, relay) = upstream().await;
     let d = fx
         .router
@@ -1192,4 +1196,76 @@ async fn a_kept_conversation_is_asked_again_after_a_blip() {
     fx.up.answer("key-a", 429, &[("retry-after", "30")]);
     assert_eq!(fx.tool_round(&s).await, 200);
     assert_eq!(fx.up.take_seen(), ["key-a", "key-b"]);
+}
+
+#[tokio::test]
+async fn relay_and_egress_reject_ssrf_and_plaintext_by_default() {
+    let fx = setup().await;
+    let d = fx
+        .router
+        .create_pool(&fx.space, pool_req("relay-ssrf"), fx.auth())
+        .await
+        .unwrap();
+    for bad_relay in [
+        "http://127.0.0.1:8080",
+        "https://127.0.0.1:8080",
+        "https://169.254.169.254/latest",
+        "https://10.0.0.1/v1",
+        "https://[::1]/v1",
+        "https://localhost/v1",
+        "https://metadata.google.internal/v1",
+        "http://relay.example.com/v1",
+    ] {
+        let mut req = add_req("bad", "k");
+        req.kind = PoolAccountKind::ExternalRelay;
+        req.upstream_base_url = Some(bad_relay.into());
+        assert!(
+            fx.router
+                .add_account(&d.pool.id, req, fx.auth())
+                .await
+                .is_err(),
+            "should reject relay URL {bad_relay}"
+        );
+    }
+    for bad_egress in [
+        "socks5://proxy.example.com:1080",
+        "http://127.0.0.1:3128",
+        "http://169.254.169.254:80",
+        "socks5h://10.0.0.5:1080",
+    ] {
+        let mut req = add_req("bad-egress", "k");
+        req.egress_proxy_url = Some(bad_egress.into());
+        assert!(
+            fx.router
+                .add_account(&d.pool.id, req, fx.auth())
+                .await
+                .is_err(),
+            "should reject egress URL {bad_egress}"
+        );
+    }
+    let mut ok = add_req("good-relay", "k");
+    ok.kind = PoolAccountKind::ExternalRelay;
+    ok.upstream_base_url = Some("https://relay.example.com/v1".into());
+    ok.egress_proxy_url = Some("socks5h://proxy.example.com:1080".into());
+    assert!(
+        fx.router
+            .add_account(&d.pool.id, ok, fx.auth())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn failed_probe_does_not_storm_resting_account() {
+    let fx = setup().await;
+    let _pool = fx.pool("team", &["key-a"]).await;
+    let s = SessionId::new();
+    fx.up.answer_with("key-a", 500, &[], "internal error");
+    // 1st request enters guessed rest.
+    assert_eq!(fx.call(&s).await.0, 500);
+    // 2nd request performs the single early probe, which also fails.
+    assert_eq!(fx.call(&s).await.0, 500);
+    // 3rd request must not probe again while resting.
+    assert_eq!(fx.call(&s).await.0, 429);
+    assert_eq!(fx.up.take_seen(), ["key-a", "key-a"]);
 }
