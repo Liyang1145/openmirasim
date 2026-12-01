@@ -218,6 +218,9 @@ jobs:
     name: Android Client (arm64 APK)
     needs: prepare
     runs-on: ubuntu-latest
+    outputs:
+      sign_mode: ${{ steps.sign.outputs.sign_mode }}
+      cert_sha256: ${{ steps.sign.outputs.cert_sha256 }}
     env:
       NDK_VERSION: "27.2.12479018"
     steps:
@@ -283,6 +286,7 @@ jobs:
         run: pnpm dlx @tauri-apps/cli@^2 android build --apk --target aarch64 --ci
 
       - name: Zipalign and sign release APK
+        id: sign
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
@@ -308,11 +312,12 @@ jobs:
 
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "Signing with configured ANDROID_KEYSTORE_BASE64 secret..."
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${WORK_DIR}/release.keystore"
-            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n[:space:]' | base64 -d > "${WORK_DIR}/release.keystore"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD//$'\r'/}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS//$'\r'/}"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
-            SIGN_MODE="configured-keystore"
+            KEY_PASS="${KEY_PASS//$'\r'/}"
+            SIGN_MODE="fixed-release-keystore"
           else
             echo "No ANDROID_KEYSTORE_BASE64 secret configured; generating self-signed release key for sideload installability..."
             keytool -genkeypair -v \
@@ -325,7 +330,7 @@ jobs:
             KS_PASS="openmirasim"
             KEY_ALIAS="openmirasim"
             KEY_PASS="openmirasim"
-            SIGN_MODE="self-signed"
+            SIGN_MODE="ephemeral-self-signed"
           fi
 
           OUT_APK="dist/OpenMirasim-${RELEASE_TAG}-android-arm64.apk"
@@ -340,9 +345,13 @@ jobs:
             --out "$OUT_APK" \
             "${WORK_DIR}/aligned.apk"
 
-          "${BUILD_TOOLS}/apksigner" verify --verbose "$OUT_APK"
+          VERIFY_OUT="$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$OUT_APK")"
+          echo "$VERIFY_OUT"
+          CERT_SHA256="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1)"
+          echo "sign_mode=$SIGN_MODE" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT_APK"
-          echo "Android APK signed ($SIGN_MODE)"
+          echo "Android APK signed ($SIGN_MODE), SHA-256: $CERT_SHA256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -377,8 +386,15 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           REPO: ${{ github.repository }}
+          ANDROID_SIGN_MODE: ${{ needs.android-apk.outputs.sign_mode }}
+          ANDROID_CERT_SHA256: ${{ needs.android-apk.outputs.cert_sha256 }}
         run: |
           set -euo pipefail
+          if [ "$ANDROID_SIGN_MODE" = "fixed-release-keystore" ]; then
+            SIGN_NOTE="> **Android 固定签名**：本 APK 使用仓库固定 Release 证书签名（证书 SHA-256：\`${ANDROID_CERT_SHA256}\`），后续新版本可直接覆盖升级并保留本地数据。"
+          else
+            SIGN_NOTE="> **Android 签名说明**：未配置仓库 \`ANDROID_KEYSTORE_BASE64\` Secret，本次使用临时自签名证书（可直接安装，但跨版本覆盖升级需先卸载旧版）。"
+          fi
           cat > release-notes.md <<EOF
           ## OpenMirasim ${RELEASE_TAG}
 
@@ -400,7 +416,7 @@ jobs:
           OM_STATIC_DIR=./web OM_BIND=0.0.0.0:4939 ./bin/om-server
           \`\`\`
 
-          > **Android 签名说明**：未配置仓库 \`ANDROID_KEYSTORE_BASE64\` Secret 时，APK 使用自动生成的自签名证书签名（可直接安装）；如需跨版本覆盖升级保留本地数据，请在仓库 Settings → Secrets 中配置 \`ANDROID_KEYSTORE_BASE64\`、\`ANDROID_KEYSTORE_PASSWORD\`、\`ANDROID_KEY_ALIAS\`、\`ANDROID_KEY_PASSWORD\`。
+          ${SIGN_NOTE}
           EOF
 
           if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
