@@ -194,7 +194,7 @@ impl Scheduler {
         by: &MemberId,
         enabled: bool,
     ) -> CoreResult<Schedule> {
-        let old = self.schedule_for(id, by).await?;
+        let old = self.schedule_visible(id, by).await?;
         self.check_manages(&old, by).await?;
         if enabled {
             self.check_owner(&old.space_id, by, &old.target).await?;
@@ -220,34 +220,51 @@ impl Scheduler {
 
     /// Deletes a schedule; `by` must be its owner or an admin of its space.
     pub async fn delete(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<()> {
-        let s = self.schedule_for(id, by).await?;
+        let s = self.schedule_visible(id, by).await?;
         self.check_manages(&s, by).await?;
         self.db().delete_schedule(id).await?;
         self.audit(by, "schedule.deleted", &s).await;
         Ok(())
     }
 
+    /// Loads a schedule in `by`'s space whose target session (if any) is visible to `by`.
+    /// Keeps private DM sessions hidden (`NotFound`) while still letting admins pause or
+    /// delete runaway schedules targeting visible non-shared sessions.
+    async fn schedule_visible(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<Schedule> {
+        let s = self.db().get_schedule(id).await?;
+        let same_space = match self.db().get_member(by).await {
+            Ok(m) if m.space_id == s.space_id => true,
+            Ok(_) | Err(CoreError::NotFound(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if !same_space {
+            return Err(CoreError::NotFound(format!("schedule {id}")));
+        }
+        if let ScheduleTarget::Session { session_id, .. } = &s.target {
+            self.db()
+                .can_control_session(session_id, by)
+                .await
+                .map_err(|err| match err {
+                    CoreError::NotFound(_) => CoreError::NotFound(format!("schedule {id}")),
+                    other => other,
+                })?;
+        }
+        Ok(s)
+    }
+
     /// Loads a schedule for `by`; a schedule of another space looks like `NotFound`.
     async fn schedule_for(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<Schedule> {
-        let s = self.db().get_schedule(id).await?;
-        match self.db().get_member(by).await {
-            Ok(m) if m.space_id == s.space_id => {
-                if let ScheduleTarget::Session { session_id, .. } = &s.target {
-                    self.db()
-                        .require_session_control(session_id, by)
-                        .await
-                        .map_err(|err| match err {
-                            CoreError::NotFound(_) => CoreError::NotFound(format!("schedule {id}")),
-                            other => other,
-                        })?;
-                }
-                Ok(s)
-            }
-            Ok(_) | Err(CoreError::NotFound(_)) => {
-                Err(CoreError::NotFound(format!("schedule {id}")))
-            }
-            Err(e) => Err(e),
+        let s = self.schedule_visible(id, by).await?;
+        if let ScheduleTarget::Session { session_id, .. } = &s.target {
+            self.db()
+                .require_session_control(session_id, by)
+                .await
+                .map_err(|err| match err {
+                    CoreError::NotFound(_) => CoreError::NotFound(format!("schedule {id}")),
+                    other => other,
+                })?;
         }
+        Ok(s)
     }
 
     /// The owner, or an active admin of the schedule's space.
@@ -309,7 +326,7 @@ impl Scheduler {
             .map_err(|_| CoreError::Harness("scheduler is shut down".into()))?;
         self.audit(by, "schedule.triggered", &s).await;
         let now = now_ms();
-        Ok(self.fire(s, now, true).await)
+        Ok(self.fire(s, now, true, Some(by.clone())).await)
     }
 
     /// Fires every schedule due at `now`. Each fire runs on its own task; the handles
@@ -344,7 +361,7 @@ impl Scheduler {
                     };
                     this.record(run).await
                 } else {
-                    this.fire(s, slot, false).await
+                    this.fire(s, slot, false, None).await
                 }
             }));
         }
@@ -439,7 +456,13 @@ impl Scheduler {
         })
     }
 
-    async fn fire(&self, s: Schedule, slot: i64, manual: bool) -> ScheduleRun {
+    async fn fire(
+        &self,
+        s: Schedule,
+        slot: i64,
+        manual: bool,
+        actor: Option<MemberId>,
+    ) -> ScheduleRun {
         // Hold the refcounted starting guard across `outcome()` AND `self.record(run)` so
         // a concurrent `OverlapPolicy::Skip` fire cannot sneak in between creating the
         // session and persisting the `schedule_runs` row.
@@ -465,14 +488,14 @@ impl Scheduler {
             match guard {
                 Some(g) => {
                     _starting = Some(g);
-                    self.outcome(&s).await
+                    self.outcome(&s, actor.as_ref()).await
                 }
                 None => RunOutcome::Skipped {
                     reason: SkipReason::PreviousRunActive,
                 },
             }
         } else {
-            self.outcome(&s).await
+            self.outcome(&s, actor.as_ref()).await
         };
         let run = ScheduleRun {
             id: ScheduleRunId::new(),
@@ -487,14 +510,16 @@ impl Scheduler {
         self.record(run).await
     }
 
-    async fn outcome(&self, s: &Schedule) -> RunOutcome {
+    async fn outcome(&self, s: &Schedule, actor: Option<&MemberId>) -> RunOutcome {
         let skipped = |reason| RunOutcome::Skipped { reason };
         let failed = |e: CoreError, session_id| RunOutcome::Failed {
             error: e.to_string(),
             session_id,
         };
-        // Re-check the owner at fire time.
-        match self.db().get_member(&s.created_by).await {
+        // Manual triggers execute and bill under the triggering actor; timetable fires
+        // execute under the schedule's creator.
+        let acting = actor.unwrap_or(&s.created_by);
+        match self.db().get_member(acting).await {
             Ok(m) if !m.is_active() || m.space_id != s.space_id => {
                 return skipped(SkipReason::CreatorDisabled);
             }
@@ -505,18 +530,14 @@ impl Scheduler {
             Err(CoreError::NotFound(_)) => return skipped(SkipReason::CreatorDisabled),
             Err(e) => return failed(e, None),
         }
-        let owner = Some(s.created_by.clone());
+        let owner = Some(acting.clone());
         match &s.target {
             ScheduleTarget::Session {
                 session_id,
                 prompt,
                 mode,
             } => {
-                match self
-                    .db()
-                    .can_control_session(session_id, &s.created_by)
-                    .await
-                {
+                match self.db().can_control_session(session_id, acting).await {
                     Ok(true) => {}
                     Ok(false) => return skipped(SkipReason::CreatorNotAllowed),
                     Err(e) => return failed(e, None),

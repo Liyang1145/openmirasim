@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::VecDeque;
 
 const MAX_HISTORY_BYTES: usize = 24 * 1024;
-const MAX_REPLAY_EVENTS: usize = 512;
+const MAX_REPLAY_EVENTS: usize = 32_768;
 
 pub(crate) struct BranchSeed {
     pub source: SessionId,

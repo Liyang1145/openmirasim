@@ -219,6 +219,17 @@ pub struct SkillRecord {
     pub updated_at: i64,
 }
 
+impl SkillRecord {
+    /// Whether `caller` is permitted to see or resolve this skill.
+    /// Space-scoped skills are shared; Workspace-scoped skills are private to their creator.
+    pub fn is_visible_to(&self, caller: &MemberId, _is_admin: bool) -> bool {
+        match self.scope {
+            HubScopeLevel::Space => true,
+            HubScopeLevel::Workspace => &self.created_by == caller,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSkillRequest {
     pub scope: HubScopeLevel,
@@ -874,6 +885,8 @@ impl HubStore {
     pub fn list_skills(
         &self,
         space_id: &SpaceId,
+        caller: &MemberId,
+        is_admin: bool,
         scope: Option<HubScopeLevel>,
         workspace_id: Option<&WorkspaceId>,
     ) -> Vec<SkillRecord> {
@@ -885,13 +898,34 @@ impl HubStore {
             .skills
             .iter()
             .filter(|s| &s.space_id == space_id)
+            .filter(|s| s.is_visible_to(caller, is_admin))
             .filter(|s| scope.is_none_or(|sc| s.scope == sc))
             .filter(|s| workspace_id.is_none_or(|w| s.workspace_id.as_ref() == Some(w)))
             .cloned()
             .collect()
     }
 
-    pub fn get_skill(&self, space_id: &SpaceId, id: &str) -> CoreResult<SkillRecord> {
+    pub fn get_skill(
+        &self,
+        space_id: &SpaceId,
+        id: &str,
+        caller: &MemberId,
+        is_admin: bool,
+    ) -> CoreResult<SkillRecord> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .skills
+            .iter()
+            .find(|s| &s.space_id == space_id && s.id == id && s.is_visible_to(caller, is_admin))
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("skill {id}")))
+    }
+
+    /// Admin lookup for moderation (e.g., deleting a member's Workspace skill).
+    pub fn get_skill_for_admin(&self, space_id: &SpaceId, id: &str) -> CoreResult<SkillRecord> {
         let guard = self
             .inner
             .lock()
@@ -934,6 +968,7 @@ impl HubStore {
             s.space_id == space_id
                 && s.scope == req.scope
                 && s.workspace_id == req.workspace_id
+                && (req.scope == HubScopeLevel::Space || s.created_by == by)
                 && s.name.eq_ignore_ascii_case(&name)
         });
         if duplicate {
@@ -988,6 +1023,8 @@ impl HubStore {
         &self,
         space_id: &SpaceId,
         id: &str,
+        caller: &MemberId,
+        is_admin: bool,
         req: UpdateSkillRequest,
     ) -> CoreResult<SkillRecord> {
         let mut guard = self
@@ -997,9 +1034,22 @@ impl HubStore {
         let idx = guard
             .skills
             .iter()
-            .position(|s| &s.space_id == space_id && s.id == id)
+            .position(|s| {
+                &s.space_id == space_id && s.id == id && s.is_visible_to(caller, is_admin)
+            })
             .ok_or_else(|| CoreError::NotFound(format!("skill {id}")))?;
         let mut updated = guard.skills[idx].clone();
+        match updated.scope {
+            HubScopeLevel::Space if !is_admin => {
+                return Err(CoreError::Forbidden(
+                    "only admins may modify Space skills".into(),
+                ));
+            }
+            HubScopeLevel::Workspace if &updated.created_by != caller => {
+                return Err(CoreError::NotFound(format!("skill {id}")));
+            }
+            _ => {}
+        }
         if let Some(version) = req.version {
             let v = version.trim().to_string();
             if v.is_empty() || v.len() > 32 {
@@ -1051,7 +1101,13 @@ impl HubStore {
         Ok(updated)
     }
 
-    pub fn delete_skill(&self, space_id: &SpaceId, id: &str) -> CoreResult<SkillRecord> {
+    pub fn delete_skill(
+        &self,
+        space_id: &SpaceId,
+        id: &str,
+        caller: &MemberId,
+        is_admin: bool,
+    ) -> CoreResult<SkillRecord> {
         let mut guard = self
             .inner
             .lock()
@@ -1059,8 +1115,24 @@ impl HubStore {
         let idx = guard
             .skills
             .iter()
-            .position(|s| &s.space_id == space_id && s.id == id)
+            .position(|s| {
+                &s.space_id == space_id
+                    && s.id == id
+                    && (is_admin || s.is_visible_to(caller, false))
+            })
             .ok_or_else(|| CoreError::NotFound(format!("skill {id}")))?;
+        let target = &guard.skills[idx];
+        match target.scope {
+            HubScopeLevel::Space if !is_admin => {
+                return Err(CoreError::Forbidden(
+                    "only admins may delete Space skills".into(),
+                ));
+            }
+            HubScopeLevel::Workspace if &target.created_by != caller && !is_admin => {
+                return Err(CoreError::NotFound(format!("skill {id}")));
+            }
+            _ => {}
+        }
         let mut next = guard.clone();
         let removed = next.skills.remove(idx);
         self.flush_snapshot(&next)?;
@@ -1145,6 +1217,7 @@ impl HubStore {
                 &sk.space_id == space_id
                     && sk.scope == HubScopeLevel::Workspace
                     && sk.workspace_id.as_ref() == Some(ws)
+                    && &sk.created_by == caller
             }) {
                 let key = sk.name.to_ascii_lowercase();
                 let had_space = merged_skills.contains_key(&key);
@@ -1370,6 +1443,8 @@ mod tests {
             .update_skill(
                 &space,
                 &skill.id,
+                &admin,
+                true,
                 UpdateSkillRequest {
                     lifecycle: Some(SkillLifecycle::Active),
                     ..Default::default()
@@ -1377,6 +1452,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(active_skill.lifecycle, SkillLifecycle::Active);
+
+        // Workspace-scoped skills are strictly isolated per member (mirroring MCP isolation)
+        let alice_skill = store
+            .create_skill(
+                space.clone(),
+                alice.clone(),
+                CreateSkillRequest {
+                    scope: HubScopeLevel::Workspace,
+                    workspace_id: Some(ws.clone()),
+                    name: "personal-checklist".into(),
+                    version: "1.0.0".into(),
+                    description: "Alice private skill".into(),
+                    tags: vec![],
+                    instructions: "Alice private checklist".into(),
+                    lifecycle: SkillLifecycle::Active,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .get_skill(&space, &alice_skill.id, &bob, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .update_skill(
+                    &space,
+                    &alice_skill.id,
+                    &bob,
+                    false,
+                    UpdateSkillRequest {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .delete_skill(&space, &alice_skill.id, &bob, false)
+                .is_err()
+        );
+        assert!(
+            store
+                .effective(&space, &bob, Some(&ws))
+                .skills
+                .iter()
+                .all(|s| s.record.id != alice_skill.id)
+        );
+        assert!(
+            store
+                .effective(&space, &alice, Some(&ws))
+                .skills
+                .iter()
+                .any(|s| s.record.id == alice_skill.id)
+        );
+        // Clean up Alice's workspace skill so downstream skill-count assertions stay exact
+        store
+            .delete_skill(&space, &alice_skill.id, &alice, false)
+            .unwrap();
 
         // Reload from disk and verify per-member effective views + probe
         let reloaded = HubStore::new(Some(path));

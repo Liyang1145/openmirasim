@@ -255,7 +255,14 @@ pub fn all_within(cwd: &str, locations: &[String]) -> bool {
                     && n != root
                     && !n
                         .strip_prefix(&root)
-                        .map(|rel| rel.components().any(|c| c.as_os_str() == ".git"))
+                        .map(|rel| {
+                            rel.components().any(|c| {
+                                c.as_os_str() == ".git"
+                                    || c.as_os_str()
+                                        .to_str()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+                            })
+                        })
                         .unwrap_or(true)
             }
             None => false,

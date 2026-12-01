@@ -282,6 +282,11 @@ impl Orchestrator {
         self
     }
 
+    /// Whether a Bubblewrap sandbox is configured on this orchestrator.
+    pub fn has_bwrap_sandbox(&self) -> bool {
+        self.bwrap.is_some()
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }
@@ -433,6 +438,11 @@ impl Orchestrator {
                 "a shared agent needs a sandboxed headless harness".into(),
             ));
         }
+        if !harness.capabilities().native_approval {
+            return Err(CoreError::InvalidInput(
+                "a shared agent requires a harness with native tool approval".into(),
+            ));
+        }
         if self.key_proxy.is_none() && harness.has_private_provider_env() {
             return Err(CoreError::InvalidInput(
                 "configure the model key proxy before sharing an agent that receives host provider credentials".into(),
@@ -501,8 +511,10 @@ impl Orchestrator {
             Some(SessionOrigin::Branch(seed)) => seed.base_commit.as_deref(),
             _ => None,
         };
-        let needs_tree =
-            branch || config.workspace_id.is_some() || config.sandbox == SandboxMode::Bwrap;
+        let needs_tree = branch
+            || config.workspace_id.is_some()
+            || config.sandbox == SandboxMode::Bwrap
+            || (access.is_some() && config.cwd.is_empty() && self.workspaces.is_some());
         let prepared = if needs_tree {
             let mgr = self.workspace_manager()?;
             if let Some(ws_id) = &config.workspace_id {

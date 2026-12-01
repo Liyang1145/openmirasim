@@ -333,7 +333,7 @@ impl Harness for AcpHarness {
             turn_task: Mutex::new(None),
             permissions: Mutex::default(),
             tool_titles: Mutex::default(),
-            loading: AtomicBool::new(false),
+            loading: AtomicBool::new(true),
             events: Mutex::new(Some(tx)),
             child: tokio::sync::Mutex::new(child),
         });
@@ -349,6 +349,7 @@ impl Harness for AcpHarness {
                 if let Ok(mut n) = state.native_id.lock() {
                     *n = Some(native_id.clone());
                 }
+                state.loading.store(false, Ordering::SeqCst);
                 state.emit(HarnessEvent::NativeSessionId(native_id)).await;
                 Ok(StartedSession {
                     session: Box::new(AcpSession { state }),
@@ -406,17 +407,14 @@ impl AcpHarness {
                     capability: "resume (session/load)",
                 });
             }
-            state.loading.store(true, Ordering::SeqCst);
-            let result = state
+            state
                 .conn
                 .request(
                     "session/load",
                     json!({"sessionId": native, "cwd": cwd, "mcpServers": []}),
                     timeout,
                 )
-                .await;
-            state.loading.store(false, Ordering::SeqCst);
-            result?;
+                .await?;
             Ok(native.clone())
         } else {
             let created = state

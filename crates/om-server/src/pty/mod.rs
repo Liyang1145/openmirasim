@@ -21,7 +21,7 @@ use om_core::{CoreError, CoreResult};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use ring::{ByteRingBuffer, DEFAULT_RING_CAPACITY};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -88,6 +88,7 @@ pub enum PtyOutput {
 enum PtyControl {
     Write(Bytes),
     Resize { cols: u16, rows: u16 },
+    CloseOnEof,
     Kill,
 }
 
@@ -96,6 +97,7 @@ struct LivePty {
     rows: Arc<AtomicU16>,
     active: Arc<AtomicBool>,
     killed: Arc<AtomicBool>,
+    reaped: Arc<AtomicBool>,
     recording_bytes: Arc<AtomicU64>,
     ring: Arc<Mutex<ByteRingBuffer>>,
     output_tx: broadcast::Sender<PtyOutput>,
@@ -107,7 +109,11 @@ struct LivePty {
 fn terminate_pty_child(
     killer: &Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     child_pid: Option<u32>,
+    reaped: Option<&AtomicBool>,
 ) {
+    if reaped.is_some_and(|r| r.load(Ordering::Acquire)) {
+        return;
+    }
     #[cfg(unix)]
     if let Some(pid) = child_pid
         && pid > 0
@@ -177,7 +183,9 @@ impl PtyAttachment {
 #[derive(Default)]
 struct LiveTable {
     entries: HashMap<SessionId, Arc<LivePty>>,
-    spawning: HashSet<SessionId>,
+    /// Sessions currently spawning; value is `true` if `kill()` or `shutdown_all()` was
+    /// called while spawn was still in flight.
+    spawning: HashMap<SessionId, bool>,
 }
 
 struct SpawnReservation {
@@ -294,7 +302,7 @@ impl PtyManager {
                 )));
             }
 
-            if table.spawning.contains(session_id) {
+            if table.spawning.contains_key(session_id) {
                 return Err(CoreError::InvalidInput(format!(
                     "PTY for session {session_id} is already starting"
                 )));
@@ -308,7 +316,7 @@ impl PtyManager {
                 )));
             }
 
-            table.spawning.insert(session_id.clone());
+            table.spawning.insert(session_id.clone(), false);
         }
 
         let mut reservation = SpawnReservation {
@@ -387,12 +395,12 @@ impl PtyManager {
         let killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>> =
             Arc::new(Mutex::new(child.clone_killer()));
         let mut reader = pair.master.try_clone_reader().map_err(|e| {
-            terminate_pty_child(&killer, child_pid);
+            terminate_pty_child(&killer, child_pid, None);
             let _ = child.wait();
             CoreError::Io(std::io::Error::other(format!("clone PTY reader: {e}")))
         })?;
         let mut writer = pair.master.take_writer().map_err(|e| {
-            terminate_pty_child(&killer, child_pid);
+            terminate_pty_child(&killer, child_pid, None);
             let _ = child.wait();
             CoreError::Io(std::io::Error::other(format!("take PTY writer: {e}")))
         })?;
@@ -400,7 +408,7 @@ impl PtyManager {
 
         let mut cast_writer = if let Some(dir) = &self.config.recordings_dir {
             let cast_path = safe_cast_path(dir, session_id.as_str()).inspect_err(|_| {
-                terminate_pty_child(&killer, child_pid);
+                terminate_pty_child(&killer, child_pid, None);
                 let _ = child.wait();
             })?;
             Some(
@@ -412,7 +420,7 @@ impl PtyManager {
                     self.config.max_cast_bytes,
                 )
                 .inspect_err(|_| {
-                    terminate_pty_child(&killer, child_pid);
+                    terminate_pty_child(&killer, child_pid, None);
                     let _ = child.wait();
                 })?,
             )
@@ -424,6 +432,7 @@ impl PtyManager {
         let rows_atom = Arc::new(AtomicU16::new(rows));
         let active_atom = Arc::new(AtomicBool::new(true));
         let killed_atom = Arc::new(AtomicBool::new(false));
+        let reaped_atom = Arc::new(AtomicBool::new(false));
         let rec_bytes = Arc::new(AtomicU64::new(
             cast_writer
                 .as_ref()
@@ -439,6 +448,7 @@ impl PtyManager {
             rows: rows_atom.clone(),
             active: active_atom.clone(),
             killed: killed_atom.clone(),
+            reaped: reaped_atom.clone(),
             recording_bytes: rec_bytes.clone(),
             ring: ring.clone(),
             output_tx: output_tx.clone(),
@@ -451,16 +461,18 @@ impl PtyManager {
         let exit_sync: Arc<(Mutex<Option<Option<u32>>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let exit_sync_writer = exit_sync.clone();
+        let reap_flag = reaped_atom.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(format!("pty-reap-{}", session_id.as_str()))
             .spawn(move || {
                 let code = child.wait().ok().map(|s| s.exit_code());
+                reap_flag.store(true, Ordering::Release);
                 let (lock, cvar) = &*exit_sync_writer;
                 *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
                 cvar.notify_all();
             })
         {
-            terminate_pty_child(&killer, child_pid);
+            terminate_pty_child(&killer, child_pid, None);
             return Err(CoreError::Io(std::io::Error::other(format!(
                 "failed to spawn pty-reap thread: {e}"
             ))));
@@ -471,12 +483,13 @@ impl PtyManager {
         let ctrl_rows = rows_atom.clone();
         let ctrl_killer = killer.clone();
         let ctrl_killed = killed_atom.clone();
+        let ctrl_reaped = reaped_atom.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(format!("pty-ctrl-{}", session_id.as_str()))
             .spawn(move || {
                 while let Some(cmd) = control_rx.blocking_recv() {
                     if ctrl_killed.load(Ordering::Acquire) {
-                        terminate_pty_child(&ctrl_killer, child_pid);
+                        terminate_pty_child(&ctrl_killer, child_pid, Some(&ctrl_reaped));
                         break;
                     }
                     match cmd {
@@ -500,8 +513,9 @@ impl PtyManager {
                                 ctrl_rows.store(rows, Ordering::Relaxed);
                             }
                         }
+                        PtyControl::CloseOnEof => break,
                         PtyControl::Kill => {
-                            terminate_pty_child(&ctrl_killer, child_pid);
+                            terminate_pty_child(&ctrl_killer, child_pid, Some(&ctrl_reaped));
                             break;
                         }
                     }
@@ -511,18 +525,31 @@ impl PtyManager {
             })
         {
             killed_atom.store(true, Ordering::Release);
-            terminate_pty_child(&killer, child_pid);
+            terminate_pty_child(&killer, child_pid, Some(&reaped_atom));
             return Err(CoreError::Io(std::io::Error::other(format!(
                 "failed to spawn pty-ctrl thread: {e}"
             ))));
         }
 
-        // Commit entry before starting the reader thread so it can safely remove itself on EOF.
-        {
+        // Commit entry before starting the reader thread; abort immediately if `kill()` or
+        // `shutdown_all()` raced while `openpty` / `spawn_command` was in flight.
+        let cancelled = {
             let mut table = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-            table.spawning.remove(session_id);
-            table.entries.insert(session_id.clone(), live_entry);
+            let kill_requested = table.spawning.remove(session_id).unwrap_or(false);
+            if !kill_requested {
+                table.entries.insert(session_id.clone(), live_entry);
+            }
             reservation.committed = true;
+            kill_requested
+        };
+        if cancelled {
+            killed_atom.store(true, Ordering::Release);
+            active_atom.store(false, Ordering::Release);
+            terminate_pty_child(&killer, child_pid, Some(&reaped_atom));
+            let _ = control_tx.try_send(PtyControl::Kill);
+            return Err(CoreError::InvalidInput(format!(
+                "PTY for session {session_id} was closed while starting"
+            )));
         }
 
         // 3. Dedicated master reader thread: ring buffer + .cast + broadcast fan-out.
@@ -530,8 +557,8 @@ impl PtyManager {
         let sid_owned = session_id.clone();
         let ctrl_on_eof = control_tx.clone();
         let read_active = active_atom.clone();
-        let read_killed = killed_atom.clone();
         let read_killer = killer.clone();
+        let read_reaped = reaped_atom.clone();
         if let Err(e) = std::thread::Builder::new()
             .name(format!("pty-read-{}", session_id.as_str()))
             .spawn(move || {
@@ -554,8 +581,9 @@ impl PtyManager {
                     }
                 }
                 read_active.store(false, Ordering::Release);
-                read_killed.store(true, Ordering::Release);
-                let _ = ctrl_on_eof.try_send(PtyControl::Kill);
+                // Close master/writer cleanly without signaling the child process group on
+                // normal EOF, preventing PID-reuse races and abrupt kills during shell exit.
+                let _ = ctrl_on_eof.try_send(PtyControl::CloseOnEof);
                 // Wait briefly for `pty-reap` to populate the child's exit code.
                 let code = {
                     let (lock, cvar) = &*exit_sync;
@@ -582,7 +610,7 @@ impl PtyManager {
         {
             killed_atom.store(true, Ordering::Release);
             active_atom.store(false, Ordering::Release);
-            terminate_pty_child(&read_killer, child_pid);
+            terminate_pty_child(&read_killer, child_pid, Some(&read_reaped));
             let _ = control_tx.try_send(PtyControl::Kill);
             self.live
                 .lock()
@@ -607,7 +635,7 @@ impl PtyManager {
     /// Returns whether a live PTY is currently active or starting for `session_id`.
     pub fn is_active(&self, session_id: &SessionId) -> bool {
         let table = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        table.spawning.contains(session_id)
+        table.spawning.contains_key(session_id)
             || table
                 .entries
                 .get(session_id)
@@ -616,20 +644,24 @@ impl PtyManager {
 
     /// Terminates a live PTY for `session_id` (keeps any `.cast` recording on disk).
     pub fn kill(&self, session_id: &SessionId) -> bool {
-        let entry = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entries
-            .remove(session_id);
+        let (entry, marked_spawning) = {
+            let mut table = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            let spawning = if let Some(flag) = table.spawning.get_mut(session_id) {
+                *flag = true;
+                true
+            } else {
+                false
+            };
+            (table.entries.remove(session_id), spawning)
+        };
         if let Some(pty) = entry {
             pty.active.store(false, Ordering::Release);
             pty.killed.store(true, Ordering::Release);
-            terminate_pty_child(&pty.killer, pty.child_pid);
+            terminate_pty_child(&pty.killer, pty.child_pid, Some(&pty.reaped));
             let _ = pty.control_tx.try_send(PtyControl::Kill);
             true
         } else {
-            false
+            marked_spawning
         }
     }
 
@@ -637,12 +669,15 @@ impl PtyManager {
     pub fn shutdown_all(&self) {
         let drained: Vec<Arc<LivePty>> = {
             let mut table = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            for flag in table.spawning.values_mut() {
+                *flag = true;
+            }
             table.entries.drain().map(|(_, v)| v).collect()
         };
         for pty in drained {
             pty.active.store(false, Ordering::Release);
             pty.killed.store(true, Ordering::Release);
-            terminate_pty_child(&pty.killer, pty.child_pid);
+            terminate_pty_child(&pty.killer, pty.child_pid, Some(&pty.reaped));
             let _ = pty.control_tx.try_send(PtyControl::Kill);
         }
     }

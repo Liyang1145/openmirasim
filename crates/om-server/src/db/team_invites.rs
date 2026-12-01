@@ -311,9 +311,14 @@ impl Db {
                 return Ok(TeamJoinReceipt { id: request.id, status: request.status });
             }
             active_invite_grant(&tx, &stored)?;
-            let count: u32 = tx.query_row(
-                "SELECT count(*) FROM team_join_requests WHERE invite_id = ?1", [&invite_id], |r| r.get(0),
-            ).map_err(storage)?;
+            let count: u32 = tx
+                .query_row(
+                    "SELECT count(*) FROM team_join_requests
+                     WHERE invite_id = ?1 AND status <> 'denied'",
+                    [&invite_id],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
             if count >= MAX_REQUESTS_PER_INVITE {
                 return Err(CoreError::LimitExceeded("this invitation has reached its request limit".into()));
             }
@@ -425,7 +430,13 @@ impl Db {
                 &hash_secret(&secret),
                 "Team invitation",
                 expires_at,
-            )?;
+            )
+            .map_err(|err| match err {
+                CoreError::Storage(ref msg) if msg.contains("UNIQUE constraint failed") => {
+                    CoreError::InvalidInput("device secret is already in use".into())
+                }
+                other => other,
+            })?;
             tx.execute(
                 "UPDATE team_join_requests SET status = 'claimed' WHERE id = ?1",
                 [&request.id],

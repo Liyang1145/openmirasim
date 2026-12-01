@@ -721,11 +721,22 @@ async fn spawn_x11_session(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    let data_dir = std::env::var_os("OM_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p != FsPath::new("/"));
+    let profile_root = profile_dir.parent();
     let valid_cwd = cwd
         .map(str::trim)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_dir());
+        .filter(|p| {
+            p.is_absolute()
+                && !data_dir.as_ref().is_some_and(|dd| p.starts_with(dd))
+                && !profile_root.is_some_and(|pr| p.starts_with(pr))
+                && std::fs::symlink_metadata(p)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        });
 
     let mut gui_cmd = if binary_on_path("bwrap") {
         let mut cmd = Command::new("bwrap");
@@ -734,6 +745,8 @@ async fn spawn_x11_session(
             "--die-with-parent",
             "--new-session",
             "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
             "--ro-bind",
             "/",
             "/",
@@ -743,13 +756,34 @@ async fn spawn_x11_session(
             "/proc",
             "--tmpfs",
             "/tmp",
-            "--bind",
-        ])
-        .arg(profile_dir)
-        .arg(profile_dir)
-        .arg("--ro-bind")
-        .arg(&x11_sock)
-        .arg(&x11_sock);
+        ]);
+        // Mask host homes, server data directory, and sibling GUI profile directories
+        // before bind-mounting only this member's isolated profile and workspace.
+        let mut masked: Vec<PathBuf> = Vec::new();
+        for candidate in [
+            Some(PathBuf::from("/home")),
+            Some(PathBuf::from("/root")),
+            data_dir.clone(),
+            profile_root.map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if candidate != FsPath::new("/")
+                && !candidate.starts_with("/tmp")
+                && candidate.is_dir()
+                && !masked.contains(&candidate)
+            {
+                cmd.arg("--tmpfs").arg(&candidate);
+                masked.push(candidate);
+            }
+        }
+        cmd.arg("--bind")
+            .arg(profile_dir)
+            .arg(profile_dir)
+            .arg("--ro-bind")
+            .arg(&x11_sock)
+            .arg(&x11_sock);
         if let Some(ref dir) = valid_cwd {
             cmd.arg("--bind").arg(dir).arg(dir);
             cmd.arg("--chdir").arg(dir);

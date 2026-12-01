@@ -28,6 +28,7 @@ async fn list(
     Extension(p): Extension<Principal>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<IssuePage>> {
+    gw.team.ready().await?;
     Ok(Json(gw.team.db().list_issues(&p, q.mine, q.before).await?))
 }
 
@@ -35,6 +36,7 @@ async fn source_sessions(
     State(gw): State<GatewayState>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<Vec<SessionId>>> {
+    gw.team.ready().await?;
     Ok(Json(gw.team.db().issue_source_sessions(&p).await?))
 }
 
@@ -52,6 +54,7 @@ async fn create(
     Extension(p): Extension<Principal>,
     Json(req): Json<NewSpaceIssue>,
 ) -> ApiResult<(StatusCode, Json<SpaceIssue>)> {
+    gw.team.ready().await?;
     let issue = gw.team.db().create_issue(&p, req).await?;
     gw.team.notify();
     Ok((StatusCode::CREATED, Json(issue)))
@@ -63,6 +66,7 @@ async fn update(
     Path(number): Path<u32>,
     Json(req): Json<UpdateSpaceIssue>,
 ) -> ApiResult<Json<SpaceIssue>> {
+    gw.team.ready().await?;
     let issue = gw.team.db().update_issue(&p, number, req).await?;
     gw.team.notify();
     Ok(Json(issue))

@@ -361,7 +361,10 @@ impl WorkspaceManager {
         let Some(ws_id) = workspace_id else {
             let home = path_str(&self.member_home(None, member, &key).await?);
             let dir = self.config.root.join("scratch").join(&key);
-            std::fs::create_dir_all(&dir).map_err(|e| io("creating scratch dir", e))?;
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                self.remove_session_home(Some(&home));
+                return Err(io("creating scratch dir", e));
+            }
             return Ok(PreparedWorktree {
                 stored: StoredWorktree {
                     info: WorktreeInfo {
@@ -380,11 +383,6 @@ impl WorkspaceManager {
             });
         };
         let ws = self.db.get_workspace(ws_id).await?;
-        let home = path_str(
-            &self
-                .member_home(Some(&ws.summary.space_id), member, &key)
-                .await?,
-        );
         let repo = PathBuf::from(&ws.summary.repo_path);
         let git = Git::at(&self.config.git_bin, &repo);
         let base = base.unwrap_or(&ws.summary.default_branch);
@@ -406,6 +404,11 @@ impl WorkspaceManager {
             )
             .await
             .map_err(|_| CoreError::InvalidInput(format!("unknown base revision {base:?}")))?;
+        let home = path_str(
+            &self
+                .member_home(Some(&ws.summary.space_id), member, &key)
+                .await?,
+        );
         let path = self.config.root.join("worktrees").join(&key);
         let git_dir = self.config.root.join("gitdirs").join(&key);
         let branch = format!("om/{key}");
@@ -418,6 +421,7 @@ impl WorkspaceManager {
         if let Err(e) = made {
             let _ = self.remove_owned("worktrees", &path);
             let _ = self.remove_owned("gitdirs", &git_dir);
+            self.remove_session_home(Some(&home));
             return Err(e);
         }
         Ok(PreparedWorktree {
@@ -909,7 +913,12 @@ impl WorkspaceManager {
             || rel_path
                 .components()
                 .any(|c| !matches!(c, Component::Normal(_)))
-            || rel_path.components().any(|c| c.as_os_str() == ".git")
+            || rel_path.components().any(|c| {
+                c.as_os_str() == ".git"
+                    || c.as_os_str()
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+            })
         {
             return Err(CoreError::InvalidInput(format!(
                 "invalid relative path {rel:?}"
