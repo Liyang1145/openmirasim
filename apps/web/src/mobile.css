@@ -1,48 +1,128 @@
-/*
- * Phone layout (Android app and narrow browsers): a floating pill navigation, the
- * session as a chat thread of rounded bubbles and cards over a soft gradient, and a
- * floating composer at the bottom.
- */
-/*
- * Device geometry. The Android shell overrides these with the real status/navigation bar
- * sizes and the screen's bottom corner radius (desktop/device.ts); browsers use the
- * safe-area insets.
- */
-:root {
-  --sa-top: env(safe-area-inset-top, 0px);
-  --sa-bottom: env(safe-area-inset-bottom, 0px);
-  --sa-left: env(safe-area-inset-left, 0px);
-  --sa-right: env(safe-area-inset-right, 0px);
-  --sa-corner-bottom: 0px;
-}
+/* ==========================================================================
+ * OpenMirasim Mobile & Android Edge-to-Edge Non-Occlusion Stylesheet
+ *
+ * 1. Unconditional safe-area rules live OUTSIDE @media so desktop resolves
+ *    all --sa-*-safe values to 0px while Android tablets, foldables, and
+ *    landscape phones (> 768px) never suffer status-bar or cutout occlusion.
+ * 2. Strict Containing-Block Invariant: NEVER put backdrop-filter, filter,
+ *    or transform on .workbench, .stage, .team-workspace, .team-main, or
+ *    .stream-scroll.
+ * 3. Zero color-mix() in scrim or accent paths for Android WebView < 111.
+ * ========================================================================== */
 
-.mobile-nav {
+.mobile-nav,
+.mobile-top-scrim {
   display: none;
 }
 
-@media (max-width: 768px) {
+/* ---------- 1. Unconditional Global Safe-Area Non-Occlusion Contract ---------- */
+.connect-shell {
+  padding: calc(var(--sa-top-safe) + 20px) calc(16px + var(--sa-right-safe))
+    calc(var(--sa-bottom-occupied) + 20px) calc(16px + var(--sa-left-safe));
+}
+
+.sidebar,
+.team-nav {
+  padding-top: var(--sa-top-safe);
+  padding-bottom: var(--sa-bottom-safe);
+  padding-left: var(--sa-left-safe);
+}
+
+.sidebar-scrim,
+.team-nav-scrim {
+  z-index: var(--z-drawer-scrim);
+}
+
+.inspector,
+.worktree-drawer {
+  padding-top: var(--sa-top-safe);
+  padding-bottom: var(--sa-bottom-safe);
+  padding-right: var(--sa-right-safe);
+}
+
+.stage-header,
+.team-header,
+.split-toolbar,
+.terminal-toolbar {
+  padding-top: calc(10px + var(--sa-top-safe));
+  padding-left: calc(16px + var(--sa-left-safe));
+  padding-right: calc(16px + var(--sa-right-safe));
+}
+
+.terminal-stage {
+  padding-left: var(--sa-left-safe);
+  padding-right: var(--sa-right-safe);
+  padding-bottom: var(--sa-bottom-occupied);
+}
+
+.modal-backdrop {
+  z-index: var(--z-modal);
+  padding: calc(var(--sa-top-safe) + 16px) calc(16px + var(--sa-right-safe))
+    calc(var(--sa-bottom-occupied) + 16px) calc(16px + var(--sa-left-safe));
+}
+
+/* Native Top-Layer <dialog class="branch-dialog"> — strictly scoped to [open] */
+dialog.branch-dialog[open] {
+  max-width: min(480px, calc(100vw - var(--sa-left-safe) - var(--sa-right-safe) - 32px));
+  max-height: calc(100dvh - var(--sa-top-safe) - var(--sa-bottom-occupied) - 32px);
+  border-radius: var(--radius-lg);
+  background: var(--surface-card-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-elevated);
+}
+
+dialog.branch-dialog::backdrop {
+  background: var(--scrim-modal);
+}
+
+/* ---------- 2. Compact Mobile & Landscape Phone Layout ---------- */
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+  button,
+  a,
+  [role="tab"],
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
   .workbench {
-    --mobile-nav-h: 54px;
-    --composer-gap: 10px;
-    background: linear-gradient(180deg, #dfe8f3 0%, #cfdbea 55%, #c3cfdf 100%);
-    padding-top: calc(var(--mobile-nav-h) + var(--sa-top) + 18px);
+    --nav-float-h: 46px;
+    --nav-ctrl-size: 46px;
+    --mobile-nav-h: var(--nav-float-h);
+    --mobile-nav-gap: 8px;
+    --scrim-top-h: calc(var(--sa-top-safe) + 64px);
+    --mobile-content-top: calc(var(--sa-top-safe) + var(--nav-float-h) + 18px);
+    /* Full-bleed scroll-under: internal scroll containers carry top clearance */
+    padding-top: 0;
+    background: var(--bg-canvas-gradient);
   }
 
-  [data-theme="dark"] .workbench,
-  :root:not([data-theme="light"]) .workbench {
-    background: linear-gradient(180deg, #151a22 0%, #10141b 60%, #0c0f14 100%);
+  /* Protective Top Scrim: fades scrolled messages cleanly behind Android status bar */
+  .mobile-top-scrim {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--scrim-top-h);
+    z-index: var(--z-scrim-top);
+    pointer-events: none;
+    background: var(--scrim-top-gradient);
+    backdrop-filter: blur(var(--blur-scrim));
+    -webkit-backdrop-filter: blur(var(--blur-scrim));
+    mask-image: linear-gradient(180deg, #000 0%, #000 58%, transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 58%, transparent 100%);
   }
 
+  /* Floating Midnight Glass Pill Navigation */
   .mobile-nav {
     display: flex;
     align-items: center;
     gap: 10px;
     position: fixed;
-    /* Below the status bar, never under it. */
-    top: calc(var(--sa-top) + 8px);
-    left: calc(12px + var(--sa-left));
-    right: calc(12px + var(--sa-right));
-    z-index: 25;
+    top: calc(var(--sa-top-safe) + var(--mobile-nav-gap));
+    left: calc(12px + var(--sa-left-safe));
+    right: calc(12px + var(--sa-right-safe));
+    z-index: var(--z-floating-nav);
     pointer-events: none;
   }
 
@@ -51,90 +131,196 @@
   }
 
   .mobile-nav-round,
-  .mobile-nav-tabs,
-  .mobile-nav-avatar {
-    background: rgba(255, 255, 255, 0.62);
-    backdrop-filter: blur(18px) saturate(1.4);
-    -webkit-backdrop-filter: blur(18px) saturate(1.4);
-    border: 1px solid rgba(255, 255, 255, 0.7);
-    box-shadow: 0 6px 22px rgba(30, 45, 70, 0.12);
-  }
-
-  [data-theme="dark"] .mobile-nav-round,
-  [data-theme="dark"] .mobile-nav-tabs,
-  :root:not([data-theme="light"]) .mobile-nav-round,
-  :root:not([data-theme="light"]) .mobile-nav-tabs {
-    background: rgba(32, 38, 48, 0.72);
-    border-color: rgba(255, 255, 255, 0.08);
+  .mobile-nav-tabs {
+    background: var(--surface-pill);
+    backdrop-filter: blur(var(--blur-glass)) saturate(var(--saturate-glass));
+    -webkit-backdrop-filter: blur(var(--blur-glass)) saturate(var(--saturate-glass));
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-pill);
   }
 
   .mobile-nav-round {
-    width: 46px;
-    height: 46px;
+    width: var(--nav-ctrl-size);
+    height: var(--nav-ctrl-size);
     border-radius: 50%;
     display: grid;
     place-items: center;
-    color: var(--text-primary);
+    color: var(--ink-primary);
     flex-shrink: 0;
   }
 
   .mobile-nav-tabs {
     flex: 1;
     display: flex;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     padding: 4px;
     min-width: 0;
   }
 
   .mobile-nav-tab {
+    position: relative;
     flex: 1;
     height: 38px;
     border: 0;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--ink-pill-inactive);
     font-size: 15px;
-    font-weight: 600;
+    font-weight: var(--weight-semibold);
     letter-spacing: 0.02em;
+    transition: background-color var(--dur-base) var(--ease-spring-pill),
+      color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
   }
 
+  /* High-contrast active pill: Dark #ffffff/#12151f, Light #151924/#ffffff */
   .mobile-nav-tab.active {
-    background: #1f2023;
-    color: #ffffff;
+    background: var(--surface-pill-active);
+    color: var(--ink-pill-active);
+    box-shadow: 0 2px 10px rgba(4, 7, 16, 0.24);
   }
 
   .mobile-nav-avatar {
-    width: 46px;
-    height: 46px;
+    width: var(--nav-ctrl-size);
+    height: var(--nav-ctrl-size);
     border-radius: 50%;
     flex-shrink: 0;
-    background: #2f6f2a;
-    border-color: transparent;
-    color: #ffffff;
-    font-size: 19px;
-    font-weight: 600;
+    display: grid;
+    place-items: center;
+    background: var(--avatar-default-bg);
+    border: 1px solid transparent;
+    color: var(--avatar-default-ink);
+    font-size: 18px;
+    font-weight: var(--weight-semibold);
+    box-shadow: var(--shadow-pill);
   }
 
-  /* The floating nav replaces the sidebar toggle and the session's header chrome. */
-  .stage {
+  .mobile-nav-avatar.has-pending,
+  .mobile-nav-avatar[data-pending="true"] {
+    box-shadow: 0 0 0 2px var(--amber), var(--shadow-pill);
+  }
+
+  /* ---------- 2.1 Full-View Non-Occlusion Safe-Area Rules (All 11 Surfaces) ---------- */
+  .stage,
+  .team-workspace {
     background: transparent;
   }
 
-  .stage-header {
+  /* 1 & 2. Navigation drawers */
+  .sidebar,
+  .team-nav {
+    z-index: var(--z-drawer);
+    padding-top: var(--sa-top-safe);
+    padding-bottom: var(--sa-bottom-safe);
+    padding-left: var(--sa-left-safe);
+  }
+
+  /* 3. Right drawers on mobile/landscape phones clear both cutouts */
+  .inspector,
+  .worktree-drawer {
+    z-index: var(--z-drawer);
+    padding-top: var(--sa-top-safe);
+    padding-bottom: var(--sa-bottom-occupied);
+    padding-left: var(--sa-left-safe);
+    padding-right: var(--sa-right-safe);
+  }
+
+  /* 4. Primary chat streams: full-bleed scroll-under with dynamic --composer-h */
+  .stream-scroll,
+  .team-message-scroll {
+    padding-top: calc(var(--mobile-content-top) + 4px);
+    padding-left: calc(14px + var(--sa-left-safe));
+    padding-right: calc(14px + var(--sa-right-safe));
+    padding-bottom: calc(var(--composer-h, 54px) + var(--composer-gap) + var(--sa-bottom-occupied) + 28px);
+    scroll-padding-top: var(--mobile-content-top);
+    scroll-padding-bottom: calc(var(--composer-h, 54px) + var(--sa-bottom-occupied) + 24px);
+  }
+
+  /* 5. Team sub-pages (AttentionInbox, Tasks, Issues, Artifacts, GitReview, etc.) */
+  .team-page-scroll {
+    padding-top: calc(var(--mobile-content-top) + 4px);
+    padding-left: calc(14px + var(--sa-left-safe));
+    padding-right: calc(14px + var(--sa-right-safe));
+    padding-bottom: calc(28px + var(--sa-bottom-occupied));
+    scroll-padding-top: var(--mobile-content-top);
+  }
+
+  /* 6. Native PTY Terminal & Split Workbench */
+  .terminal-stage,
+  .split-workbench {
+    padding-top: var(--mobile-content-top);
+    padding-left: var(--sa-left-safe);
+    padding-right: var(--sa-right-safe);
+    padding-bottom: var(--sa-bottom-occupied);
+  }
+
+  .terminal-toolbar,
+  .split-toolbar {
+    padding-top: 8px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .split-pane .composer-wrap {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    padding: 8px 10px calc(10px + var(--sa-bottom-safe));
     background: transparent;
-    border-bottom: 0;
+    border-top: 0;
+  }
+
+  /* 7. Full-screen right-in Team Thread */
+  .team-chat-panes.thread-open .team-thread {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-drawer);
+    background: var(--bg-canvas-gradient);
+    padding-top: var(--sa-top-safe);
+    padding-left: var(--sa-left-safe);
+    padding-right: var(--sa-right-safe);
+    padding-bottom: 0;
+  }
+
+  .team-thread .thread-title {
+    min-height: 48px;
+    padding: 8px 14px;
+  }
+
+  .team-thread .team-message-scroll {
+    padding-top: 12px;
+  }
+
+  /* 8. Empty, loading, and room welcome states */
+  .empty-stage,
+  .team-loading,
+  .room-welcome {
+    padding-top: calc(var(--mobile-content-top) + 16px);
+    padding-left: calc(18px + var(--sa-left-safe));
+    padding-right: calc(18px + var(--sa-right-safe));
+    padding-bottom: calc(var(--composer-h, 54px) + var(--sa-bottom-occupied) + 28px);
+  }
+
+  /* 9. Compact stage & team sub-headers (zero double safe-area stacking) */
+  .stage-header,
+  .team-header {
+    padding: calc(var(--mobile-content-top) - 4px) calc(12px + var(--sa-right-safe)) 6px
+      calc(12px + var(--sa-left-safe));
     height: auto;
-    min-height: 44px;
+    min-height: 0;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-bottom: 0;
     flex-wrap: wrap;
     row-gap: 6px;
-    padding: 4px 14px;
   }
 
-  .stage-header .mobile-only[aria-label="打开会话列表"] {
+  .stage-header .mobile-only[aria-label="打开会话列表"],
+  .team-header .team-menu {
     display: none;
   }
 
-  /* Icons only, but the labels stay as accessible names. */
   .stage-header .view-switch-btn span {
     position: absolute;
     width: 1px;
@@ -154,26 +340,75 @@
     font-size: 15px;
   }
 
-  /* Chat thread */
-  .stream-scroll {
-    padding: 8px calc(14px + var(--sa-right)) calc(120px + var(--sa-bottom)) calc(14px + var(--sa-left));
+  /* Deduplicate top clearance when a visible sub-header already clears the floating nav */
+  .stage:has(> .stage-header) :is(.stream-scroll, .empty-stage),
+  .team-main:has(> .team-header)
+    :is(.team-message-scroll, .team-page-scroll, .team-loading, .room-welcome) {
+    padding-top: 8px;
   }
 
+  .stage:has(> .stage-header) .terminal-stage {
+    padding-top: 0;
+  }
+
+  /* 10. Conditional banners (sharing, branch lineage, errors) */
+  .session-sharing,
+  .branch-lineage,
+  .team-feed-error,
+  .stage > .stream-error-wrap,
+  .stage > div:has(> .error-banner) {
+    margin-left: var(--sa-left-safe);
+    margin-right: var(--sa-right-safe);
+  }
+
+  .stage:not(:has(> .stage-header))
+    > :is(.session-sharing, .branch-lineage, .stream-error-wrap, div:has(> .error-banner)):first-child,
+  .team-main:not(:has(> .team-header)) > .team-feed-error:first-child {
+    margin-top: var(--mobile-content-top);
+  }
+
+  .stage:not(:has(> .stage-header)):has(
+      > :is(.session-sharing, .branch-lineage, .stream-error-wrap, div:has(> .error-banner))
+    )
+    .stream-scroll {
+    padding-top: 8px;
+  }
+
+  .sharing-details {
+    max-width: calc(100vw - var(--sa-left-safe) - var(--sa-right-safe) - 24px);
+  }
+
+  /* 11. Global Toast host sits above modals/sheets and below floating nav */
+  .mobile-toast-host {
+    position: fixed;
+    top: calc(var(--sa-top-safe) + var(--nav-float-h) + 16px);
+    left: calc(14px + var(--sa-left-safe));
+    right: calc(14px + var(--sa-right-safe));
+    z-index: var(--z-toast);
+    pointer-events: none;
+  }
+
+  /* ---------- 2.2 Mobile Bubbles, Floating Scroll FAB & Concentric Composer ---------- */
   .stream-inner {
-    gap: 14px;
+    gap: var(--space-stream-gap);
+  }
+
+  .turn-assistant {
+    align-self: flex-start;
+    max-width: 92%;
+    background: var(--surface-bubble-ai);
+    border-radius: var(--radius-bubble);
+    padding: var(--bubble-pad-y) var(--bubble-pad-x);
+    font-size: var(--bubble-font-size);
   }
 
   .turn-user {
     max-width: 82%;
-    background: rgba(255, 255, 255, 0.55);
-    border: 0;
+    background: var(--surface-bubble-user);
+    border: 1px solid var(--border-subtle);
+    /* 24px preserves reference soft pill-bubble geometry & mobile E2E contract */
     border-radius: 24px;
     padding: 12px 18px;
-  }
-
-  [data-theme="dark"] .turn-user,
-  :root:not([data-theme="light"]) .turn-user {
-    background: rgba(255, 255, 255, 0.12);
   }
 
   .turn-user-meta {
@@ -181,18 +416,8 @@
   }
 
   .turn-user-text {
-    font-size: 16px;
-    font-weight: 600;
-  }
-
-  .turn-assistant {
-    align-self: flex-start;
-    max-width: 92%;
-    background: var(--bg-surface);
-    border-radius: 26px;
-    padding: 16px 18px;
-    box-shadow: 0 4px 18px rgba(30, 45, 70, 0.08);
-    font-size: 16px;
+    font-size: 15.5px;
+    font-weight: var(--weight-semibold);
   }
 
   .tool-card,
@@ -201,50 +426,80 @@
     border-radius: 18px;
   }
 
+  .tool-card.om-embed-card,
+  .approval-card.om-embed-card {
+    border-radius: var(--radius-bubble);
+  }
+
   .approval-actions .btn {
-    min-height: 40px;
-    border-radius: 999px;
+    min-height: 44px;
+    border-radius: var(--radius-pill);
     flex: 1;
   }
 
-  /* Floating composer */
-  .composer-wrap {
+  /* Floating circular scroll-to-bottom FAB (40px visual + 46px hit target) */
+  .scroll-bottom-fab,
+  .stream-scroll > .scroll-bottom-fab,
+  .stage > .scroll-bottom-fab {
     position: fixed;
-    left: calc(var(--composer-gap) + var(--sa-left));
-    right: calc(var(--composer-gap) + var(--sa-right));
-    bottom: calc(var(--composer-gap) + var(--sa-bottom));
+    left: 50%;
+    bottom: calc(var(--composer-h, 54px) + var(--composer-gap) + var(--sa-bottom-occupied) + 12px);
+    transform: translateX(-50%);
+    margin: 0;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    z-index: var(--z-fab);
+    transition: bottom 120ms linear, opacity var(--dur-fast) ease,
+      transform var(--dur-fast) ease;
+  }
+
+  .scroll-bottom-fab::after {
+    inset: -3px;
+  }
+
+  /* Inside split panes keep scroll FAB scoped inside each pane */
+  .split-pane .scroll-bottom-fab,
+  .split-pane .stream-scroll > .scroll-bottom-fab {
+    position: sticky;
+    left: auto;
+    transform: none;
+    bottom: 10px;
+    margin: 8px auto 0;
+  }
+
+  /* Floating concentric composer tracking --sa-ime & --sa-corner-bottom */
+  .composer-wrap,
+  .team-composer-wrap {
+    position: fixed;
+    left: calc(var(--composer-gap) + var(--sa-left-safe));
+    right: calc(var(--composer-gap) + var(--sa-right-safe));
+    bottom: calc(var(--composer-gap) + var(--sa-bottom-occupied));
     padding: 0;
     background: transparent;
     border: 0;
-    z-index: 20;
+    z-index: var(--z-composer);
   }
 
-  .composer-box {
-    /*
-     * Concentric with the screen's bottom corners: the screen radius less the gap. A tall
-     * navigation bar (three buttons) lifts the composer away from the corner, so the
-     * radius eases back toward 28px.
-     */
-    border-radius: max(
-      28px,
-      calc(var(--sa-corner-bottom) - var(--composer-gap) - max(0px, var(--sa-bottom) - 24px))
-    );
-    padding: 8px 10px 8px 18px;
-    background: rgba(255, 255, 255, 0.78);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid rgba(255, 255, 255, 0.8);
-    box-shadow: 0 8px 26px rgba(30, 45, 70, 0.14);
+  .composer-box,
+  .team-composer {
+    border-radius: var(--radius-composer);
+    padding: 8px 10px 8px 16px;
+    background: var(--surface-glass-strong);
+    backdrop-filter: blur(var(--blur-glass)) saturate(var(--saturate-glass));
+    -webkit-backdrop-filter: blur(var(--blur-glass)) saturate(var(--saturate-glass));
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-composer);
   }
 
-  [data-theme="dark"] .composer-box,
-  :root:not([data-theme="light"]) .composer-box {
-    background: rgba(28, 33, 42, 0.86);
-    border-color: rgba(255, 255, 255, 0.08);
+  :root[data-ime-open="true"] .composer-box,
+  :root[data-ime-open="true"] .team-composer {
+    border-radius: var(--radius-composer-ime);
   }
 
-  .composer-textarea {
-    font-size: 16px;
+  .composer-textarea,
+  .team-composer textarea {
+    font-size: var(--input-font-size);
     min-height: 26px;
   }
 
@@ -252,29 +507,76 @@
     display: none;
   }
 
-  .btn,
-  .icon-btn {
-    min-height: 36px;
+  .composer-send-btn,
+  .composer-stop-btn {
+    min-width: 36px;
+    height: 36px;
   }
 
-  /* Sign-in screen: clear the status bar and the gesture bar. */
+  /* ---------- 2.3 Bottom Sheet Modals & Open Native <dialog> ---------- */
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: calc(var(--sa-top-safe) + 16px) var(--sa-right-safe) 0 var(--sa-left-safe);
+  }
+
+  .modal-card {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100dvh - var(--sa-top-safe) - 16px - var(--sa-ime));
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+    border-bottom: 0;
+    padding-bottom: calc(18px + var(--sa-bottom-occupied));
+    overscroll-behavior: contain;
+  }
+
+  /* Compound consoles keep their inner .team-console-body scroll area */
+  .team-modal,
+  .automation-console-card {
+    overflow: hidden;
+  }
+
+  /* Strictly target [open] so closed native <dialog> remains hidden */
+  dialog.branch-dialog[open] {
+    margin: auto 0 0 0;
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100dvh - var(--sa-top-safe) - 16px - var(--sa-ime));
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+    border-bottom: 0;
+    padding: 20px calc(18px + var(--sa-right-safe))
+      calc(18px + var(--sa-bottom-occupied)) calc(18px + var(--sa-left-safe));
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  /* ---------- 2.4 Accessible >= 44px Touch Targets & Inputs ---------- */
+  .btn,
+  .icon-btn,
+  .team-nav-item,
+  .drawer-tab,
+  .profile-chip-select,
+  .profile-chip-del {
+    min-height: 44px;
+  }
+
+  .input,
+  .select,
+  .connect-card .input {
+    font-size: var(--input-font-size);
+  }
+
+  /* Connect screen on narrow / mobile viewports */
   .connect-shell {
     align-items: flex-start;
-    padding: calc(var(--sa-top) + 20px) calc(14px + var(--sa-right)) calc(var(--sa-bottom) + 20px)
-      calc(14px + var(--sa-left));
   }
 
   .connect-card {
-    border-radius: 28px;
+    border-radius: var(--radius-sheet);
     padding: 22px 18px;
-  }
-
-  .connect-card .input {
-    font-size: 16px;
-  }
-
-  /* Team workspace sits under the nav as well. */
-  .team-workspace {
-    background: transparent;
   }
 }
