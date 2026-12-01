@@ -67,7 +67,9 @@ async fn validate_card_references(
     if let Some(member_id) = assignee_member_id.map(str::trim).filter(|s| !s.is_empty()) {
         let member = db.get_member(&MemberId::from(member_id)).await?;
         if member.space_id != principal.space_id || !member.is_active() {
-            return Err(CoreError::InvalidInput("指派成员不属于当前空间或已停用".into()));
+            return Err(CoreError::InvalidInput(
+                "指派成员不属于当前空间或已停用".into(),
+            ));
         }
     }
     if let Some(assistant_id) = assignee_assistant_id
@@ -83,7 +85,9 @@ async fn validate_card_references(
         let sid = SessionId::from(sid);
         db.visible_session(&sid, principal).await?;
         if db.session_access(&sid, principal).await?.private {
-            return Err(CoreError::Forbidden("私有会话不能关联到空间看板卡片".into()));
+            return Err(CoreError::Forbidden(
+                "私有会话不能关联到空间看板卡片".into(),
+            ));
         }
     }
     Ok(())
@@ -316,10 +320,13 @@ fn build_delegation_prompt(
     extra_prompt: Option<&str>,
 ) -> String {
     let mut sections = Vec::new();
-    if !assistant.instructions.trim().is_empty() {
-        sections.push(format!("助手职责与工作约定\n{}", assistant.instructions.trim()));
+    let instructions = assistant.instructions.trim();
+    if !instructions.is_empty() {
+        sections.push(format!("助手职责与工作约定\n{instructions}"));
     }
-    let mut header = format!("看板任务：{}\n优先级：{}", card.title, card.priority.label());
+    let title = &card.title;
+    let priority = card.priority.label();
+    let mut header = format!("看板任务：{title}\n优先级：{priority}");
     if !card.labels.is_empty() {
         header.push_str("\n标签：");
         header.push_str(&card.labels.join("、"));

@@ -1308,10 +1308,11 @@ fn format_bounded_transcript(turns: &[DiscussionTurn], max_chars: usize) -> Stri
 
     chosen.reverse();
     let omitted = relevant.len().saturating_sub(chosen.len());
+    let body = chosen.join("\n\n");
     if omitted > 0 {
-        format!("（已省略较早的 {omitted} 条发言）\n\n{}", chosen.join("\n\n"))
+        format!("（已省略较早的 {omitted} 条发言）\n\n{body}")
     } else {
-        chosen.join("\n\n")
+        body
     }
 }
 
@@ -1373,7 +1374,10 @@ fn synthesize_deterministic_summary(
         if turn.speaker_kind == DiscussionSpeakerKind::Summary {
             continue;
         }
-        if !latest_by_speaker.iter().any(|(name, _)| name == &turn.speaker_name) {
+        if !latest_by_speaker
+            .iter()
+            .any(|(name, _)| name == &turn.speaker_name)
+        {
             latest_by_speaker.push((
                 turn.speaker_name.clone(),
                 truncate_chars(turn.content.trim(), 220),

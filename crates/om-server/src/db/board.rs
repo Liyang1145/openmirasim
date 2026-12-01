@@ -314,9 +314,7 @@ fn reindex_column_positions(
     ids: &[String],
 ) -> CoreResult<()> {
     let mut stmt = tx
-        .prepare(
-            "UPDATE team_board_cards SET position = ?1 WHERE space_id = ?2 AND id = ?3",
-        )
+        .prepare("UPDATE team_board_cards SET position = ?1 WHERE space_id = ?2 AND id = ?3")
         .map_err(storage)?;
     for (idx, card_id) in ids.iter().enumerate() {
         stmt.execute(params![idx as i64, space_id.as_str(), card_id])

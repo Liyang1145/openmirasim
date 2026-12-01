@@ -470,7 +470,7 @@ fn resolve_contained_file(
 /// Defaults to `.om-uploads`. Rejects absolute paths, `..`, `.`, `.git`, backslashes,
 /// drive prefixes, control characters, and overly deep paths.
 pub(crate) fn resolve_safe_target_subdir(target_dir: Option<&str>) -> CoreResult<PathBuf> {
-    let trimmed = target_dir.map(str::trim).unwrap_or("");
+    let trimmed = target_dir.map_or("", str::trim);
     if trimmed.is_empty() {
         return Ok(PathBuf::from(DEFAULT_UPLOAD_SUBDIR));
     }
@@ -524,13 +524,17 @@ fn copy_file_into_worktree(
     let mut posix_parts = Vec::new();
     for comp in target_subdir.components() {
         let Component::Normal(seg) = comp else {
-            return Err(CoreError::InvalidInput("invalid target_dir component".into()));
+            return Err(CoreError::InvalidInput(
+                "invalid target_dir component".into(),
+            ));
         };
         let seg_str = seg
             .to_str()
             .ok_or_else(|| CoreError::InvalidInput("invalid UTF-8 in target_dir".into()))?;
         if seg_str.eq_ignore_ascii_case(".git") {
-            return Err(CoreError::InvalidInput("cannot drop files into .git".into()));
+            return Err(CoreError::InvalidInput(
+                "cannot drop files into .git".into(),
+            ));
         }
         cur = cur.join(seg);
         match std::fs::symlink_metadata(&cur) {
@@ -578,7 +582,9 @@ fn copy_file_into_worktree(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(CoreError::Workspace(format!("inspecting destination file: {e}")));
+            return Err(CoreError::Workspace(format!(
+                "inspecting destination file: {e}"
+            )));
         }
     }
 
