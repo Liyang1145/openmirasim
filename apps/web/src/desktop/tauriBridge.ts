@@ -50,11 +50,18 @@ export function isConnectCode(raw: string): boolean {
 
 function b64urlDecode(text: string): string {
   const b64 = text.replace(/-/g, "+").replace(/_/g, "/");
-  return atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
 }
 
 function b64urlEncode(text: string): string {
-  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /**
@@ -64,12 +71,16 @@ function b64urlEncode(text: string): string {
 export function splitConnectCode(raw: string): { base: string; invite: string | null } {
   const trimmed = raw.trim();
   if (!isConnectCode(trimmed)) throw new Error("不是连接码");
-  let body: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    body = JSON.parse(b64urlDecode(trimmed.slice(CONNECT_CODE_PREFIX.length))) as Record<string, unknown>;
+    parsed = JSON.parse(b64urlDecode(trimmed.slice(CONNECT_CODE_PREFIX.length)));
   } catch {
     throw new Error("连接码已损坏");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("连接码格式无效");
+  }
+  const body = { ...(parsed as Record<string, unknown>) };
   const invite = typeof body.inv === "string" && body.inv ? body.inv : null;
   delete body.inv;
   return { base: CONNECT_CODE_PREFIX + b64urlEncode(JSON.stringify(body)), invite };
@@ -108,6 +119,12 @@ export function normalizeServerUrl(raw: string): string {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("仅允许 http:// 或 https:// 服务器地址");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("服务器地址不得包含内嵌用户名或密码");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("服务器地址不得包含查询参数或 # 片段");
   }
   return trimmed;
 }
@@ -193,9 +210,13 @@ export async function saveServerProfile(
 export async function deleteServerProfile(
   profileId: string
 ): Promise<ServerProfile[]> {
+  if (profileId === LOCAL_PROFILE_ID) {
+    throw new Error("本机服务端配置不可删除");
+  }
   const tauri = getTauriInternals();
   if (tauri) {
-    await tauri.invoke("delete_profile_token", { profileId });
+    // Rust `delete_server_profile` removes the non-local token and profile atomically
+    // while guarding `LOCAL_PROFILE_ID`.
     return await tauri.invoke<ServerProfile[]>("delete_server_profile", {
       profileId,
     });

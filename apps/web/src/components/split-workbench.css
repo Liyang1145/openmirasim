@@ -127,6 +127,17 @@
   .split-directions .view-switch-btn span, .split-back span { display: none; }
   .split-picker { width: 112px; }
 }
+@media (max-width: 768px) {
+  .split-pane .composer-wrap {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    padding: 8px;
+    background: var(--bg-canvas);
+    border-top: 1px solid var(--border-subtle);
+  }
+}
 @media (max-width: 900px) {
   .stage-header:has(#view-mode-split) {
     height: auto;

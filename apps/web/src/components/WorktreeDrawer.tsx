@@ -195,7 +195,7 @@ export function WorktreeDrawer({
       id="worktree-drawer"
       aria-label="工作区文件树、Git Diff 与审批规则"
     >
-      <div className="inspector-head">
+      <div className="inspector-header">
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           <GitCompare size={14} />
           <span>Worktree & Diff</span>
@@ -251,7 +251,7 @@ export function WorktreeDrawer({
         </button>
       </div>
 
-      <div className="inspector-body">
+      <div className="inspector-events">
         {error && (
           <div className="error-banner" role="alert" style={{ marginBottom: 10 }}>
             <span>{error}</span>

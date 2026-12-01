@@ -171,6 +171,11 @@
     padding: 12px 18px;
   }
 
+  [data-theme="dark"] .turn-user,
+  :root:not([data-theme="light"]) .turn-user {
+    background: rgba(255, 255, 255, 0.12);
+  }
+
   .turn-user-meta {
     display: none;
   }

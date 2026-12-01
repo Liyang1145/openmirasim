@@ -578,15 +578,24 @@ impl ApiClient {
                 });
             }
         }
-        let http = Client::builder()
+        let is_loopback = base_url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        let mut builder = Client::builder()
             .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CtlError {
-                status: None,
-                message: format!("failed to build HTTP client: {e}"),
-                body: None,
-            })?;
+            .redirect(reqwest::redirect::Policy::none());
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build().map_err(|e| CtlError {
+            status: None,
+            message: format!("failed to build HTTP client: {e}"),
+            body: None,
+        })?;
         Ok(Self {
             base_url,
             token: token.trim().to_string(),

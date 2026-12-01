@@ -16,6 +16,8 @@ export interface DeviceInfo {
   cornerBottom?: number;
   dark?: boolean;
   accent?: string;
+  accentTextDark?: string;
+  accentTextLight?: string;
 }
 
 interface DeviceBridge {
@@ -34,9 +36,14 @@ export function readDeviceInfo(): DeviceInfo | null {
 }
 
 const px = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? `${n}px` : null);
+const hexColor = (v: unknown) => (typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? v : null);
 
 /** Writes the device's safe areas, corner radius and accent as CSS variables. */
-export function applyDeviceInfo(info: DeviceInfo | null, root: HTMLElement = document.documentElement): void {
+export function applyDeviceInfo(
+  info: DeviceInfo | null,
+  root: HTMLElement = document.documentElement,
+  activeTheme?: "dark" | "light",
+): void {
   const vars: [string, string | null][] = [
     ["--sa-top", px(info?.top)],
     ["--sa-bottom", px(info?.bottom)],
@@ -48,14 +55,34 @@ export function applyDeviceInfo(info: DeviceInfo | null, root: HTMLElement = doc
     if (value) root.style.setProperty(name, value);
     else root.style.removeProperty(name);
   }
-  const accent = info?.accent && /^#[0-9a-fA-F]{6}$/.test(info.accent) ? info.accent : null;
+  const accent = hexColor(info?.accent);
+  const theme: "dark" | "light" =
+    activeTheme ??
+    (root.dataset.theme === "light"
+      ? "light"
+      : root.dataset.theme === "dark"
+        ? "dark"
+        : info?.dark === false
+          ? "light"
+          : "dark");
   if (accent) {
     root.style.setProperty("--accent", accent);
     root.style.setProperty("--accent-hover", `color-mix(in srgb, ${accent} 86%, black)`);
     root.style.setProperty("--accent-soft", `color-mix(in srgb, ${accent} 14%, transparent)`);
+    const accentText =
+      theme === "light" ? hexColor(info?.accentTextLight) : hexColor(info?.accentTextDark);
+    root.style.setProperty(
+      "--accent-text",
+      accentText ??
+        (theme === "light"
+          ? `color-mix(in srgb, ${accent} 82%, black)`
+          : `color-mix(in srgb, ${accent} 70%, white)`),
+    );
     root.dataset.deviceAccent = "true";
   } else if (root.dataset.deviceAccent) {
-    for (const name of ["--accent", "--accent-hover", "--accent-soft"]) root.style.removeProperty(name);
+    for (const name of ["--accent", "--accent-hover", "--accent-soft", "--accent-text"]) {
+      root.style.removeProperty(name);
+    }
     delete root.dataset.deviceAccent;
   }
 }

@@ -1202,7 +1202,7 @@ button {
 
 /* ---------- Phase 1: Worktree Diff/Files Drawer & Queue Strip ---------- */
 .worktree-drawer {
-  width: 440px;
+  width: min(440px, 100vw);
 }
 
 .drawer-tabs {

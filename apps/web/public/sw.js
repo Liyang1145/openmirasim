@@ -48,7 +48,8 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok && res.type === "basic") {
+          const contentType = (res.headers.get("content-type") || "").toLowerCase();
+          if (res.ok && res.type === "basic" && contentType.includes("text/html")) {
             const copy = res.clone();
             caches
               .open(CACHE_NAME)

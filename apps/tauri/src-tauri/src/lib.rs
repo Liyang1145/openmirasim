@@ -129,6 +129,9 @@ async fn load_profile_token(profile_id: String) -> Result<Option<String>, String
 
 #[tauri::command]
 async fn delete_profile_token(profile_id: String) -> Result<(), String> {
+    if profile_id == local_server::LOCAL_PROFILE_ID {
+        return Err("cannot delete the local server owner token".into());
+    }
     tauri::async_runtime::spawn_blocking(move || delete_token_from_keychain(&profile_id))
         .await
         .map_err(|e| format!("delete token task failed: {e}"))?

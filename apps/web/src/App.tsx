@@ -20,7 +20,7 @@ import { ConnectView } from "./components/ConnectView";
 import { EventInspector } from "./components/EventInspector";
 import { HubConsole } from "./components/HubConsole";
 import { MobileNav, type MobileTab } from "./components/MobileNav";
-import { useDeviceTheme } from "./desktop/device";
+import { applyDeviceInfo, readDeviceInfo, useDeviceTheme } from "./desktop/device";
 import { NewSessionModal } from "./components/NewSessionModal";
 import { SessionStream } from "./components/SessionStream";
 import { SessionBranches, type BranchTarget } from "./components/SessionBranches";
@@ -150,6 +150,7 @@ export function App() {
   const [worktreeOpen, setWorktreeOpen] = useState(false);
   const [teamConsoleOpen, setTeamConsoleOpen] = useState(false);
   const [workspaceEntry, setWorkspaceEntry] = useState<WorkspaceEntry | null>(null);
+  const [workspaceNavSeq, setWorkspaceNavSeq] = useState(0);
   const [automationConsoleOpen, setAutomationConsoleOpen] = useState(false);
   const [hubConsoleOpen, setHubConsoleOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
@@ -217,6 +218,7 @@ export function App() {
 
   function enterWorkspace(entry: WorkspaceEntry) {
     setWorkspaceEntry(entry);
+    setWorkspaceNavSeq((n) => n + 1);
     setWorktreeOpen(false);
     setInspectorOpen(false);
     setBranchTarget(null);
@@ -229,6 +231,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    applyDeviceInfo(readDeviceInfo(), document.documentElement, theme);
   }, [theme]);
 
   useEffect(() => {
@@ -419,6 +422,14 @@ export function App() {
         if (sid) { setWorkspaceEntry(null); openSingleSession(sid); }
       },
       onApprovalAction: ({ approvalId, sessionId, optionId }) => {
+        if (sessionId && sessionId !== selectedSessionId) {
+          setWorkspaceEntry(null);
+          openSingleSession(sessionId);
+          // Do not resolve across sessions using the previous session's permissions;
+          // focus the target session and highlight the approval for explicit review.
+          setHighlightedApprovalId(approvalId);
+          return;
+        }
         if (sessionId) { setWorkspaceEntry(null); openSingleSession(sessionId); }
         if (!canResolveApproval) {
           setHighlightedApprovalId(approvalId);
@@ -447,11 +458,13 @@ export function App() {
       if (
         params.has("approve") ||
         params.has("option") ||
-        params.has("focusApproval")
+        params.has("focusApproval") ||
+        params.has("session")
       ) {
         params.delete("approve");
         params.delete("option");
         params.delete("focusApproval");
+        params.delete("session");
         const nextQs = params.toString();
         window.history.replaceState(
           null,
@@ -464,7 +477,7 @@ export function App() {
     }
 
     return unsubscribe;
-  }, [client, canResolveApproval, openSingleSession]);
+  }, [client, canResolveApproval, openSingleSession, selectedSessionId]);
 
   // Fetch remote-screen takeover metadata only for members permitted to control sessions.
   const refreshRemoteScreen = useCallback(
@@ -812,7 +825,8 @@ export function App() {
       {workspaceEntry && client.team && principal ? <TeamWorkspace
         api={client.team} client={client} principal={principal} harnesses={harnesses}
         workspaces={workspaces} sessions={sessions} revision={teamRevision} reconnecting={teamReconnecting}
-        theme={theme} spaceLabel={serverInfo.spaceLabel} initialView={workspaceEntry}
+        theme={theme} spaceLabel={serverInfo.spaceLabel} initialView={workspaceEntry} navSeq={workspaceNavSeq}
+        onViewChange={setWorkspaceEntry}
         onWorkbench={() => setWorkspaceEntry(null)} onSession={openWorkspaceSession}
         attentionCount={attentionCount} onAttentionChange={refreshAttention}
         onSecurity={() => setTeamConsoleOpen(true)} onDisconnect={handleDisconnect} onToggleTheme={toggleTheme}

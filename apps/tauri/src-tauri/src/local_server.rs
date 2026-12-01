@@ -99,6 +99,11 @@ impl LocalServer {
         let data_dir = data_root.join("server");
         create_private_dir(&data_dir)?;
         let token_file = data_root.join("owner.token");
+        // Clear any leftover bootstrap token file before a brand-new database initializes
+        // so `om-server`'s exclusive `create_new` write cannot fail.
+        if !data_dir.join("openmirasim.db").exists() {
+            let _ = std::fs::remove_file(&token_file);
+        }
 
         let mut cmd = Command::new(&binary);
         cmd.env("OM_BIND", "127.0.0.1:0")
@@ -111,6 +116,10 @@ impl LocalServer {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        #[cfg(debug_assertions)]
+        if std::env::var_os("OM_CORS_ORIGIN").is_none() {
+            cmd.env("OM_CORS_ORIGIN", "http://127.0.0.1:5173");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -148,10 +157,10 @@ impl LocalServer {
         };
 
         if let Ok(token) = std::fs::read_to_string(&token_file) {
-            let saved = save_token(token.trim());
-            // Delete it either way: a token left on disk is the leak this avoids.
+            // Only remove the 0600 bootstrap token file AFTER the keychain write succeeds;
+            // deleting it on transient keychain failure would permanently lock out the owner.
+            save_token(token.trim())?;
             let _ = std::fs::remove_file(&token_file);
-            saved?;
         }
 
         let info = LocalServerInfo {

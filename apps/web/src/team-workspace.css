@@ -394,7 +394,7 @@
   .team-task-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
-@media (max-width: 690px) {
+@media (max-width: 768px) {
   .team-workspace { display: flex; }
   .team-main { width: 100%; }
   .team-nav {

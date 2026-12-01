@@ -29,4 +29,9 @@ describe("usage chart", () => {
   it("names all 32 configured priority slots without exposing config labels", () => {
     expect([1, 2, 26, 27, 32].map(slotLabel)).toEqual(["套餐 A", "套餐 B", "套餐 Z", "套餐 AA", "套餐 AF"]);
   });
+  it("ignores out-of-range rows and empty windows safely", () => {
+    expect(chartBuckets(3 * DAY, 3 * DAY, [{ day: DAY, totals }], "charged")).toEqual([]);
+    const rows = [{ day: -DAY, totals }, { day: DAY, totals }, { day: 10 * DAY, totals }];
+    expect(chartBuckets(0, 3 * DAY, rows, "charged").map(row => row.value)).toEqual([0, 13, 0]);
+  });
 });

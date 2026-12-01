@@ -163,19 +163,27 @@ export function HubConsole({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
+  const loadReqRef = useRef(0);
+  const effectiveReqRef = useRef(0);
+
   const loadEffective = useCallback(
     async (wsId: string) => {
+      const req = ++effectiveReqRef.current;
       try {
         const res = await client.getEffectiveHub(wsId || undefined);
+        if (req !== effectiveReqRef.current) return;
         setEffective(res);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "加载生效视图失败");
+        if (req === effectiveReqRef.current) {
+          setError(err instanceof Error ? err.message : "加载生效视图失败");
+        }
       }
     },
     [client]
   );
 
   const loadAll = useCallback(async () => {
+    const req = ++loadReqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -183,13 +191,18 @@ export function HubConsole({
         client.listMcpServers(),
         client.listSkills(),
       ]);
+      if (req !== loadReqRef.current) return;
       setServers(mcpList);
       setSkills(skillList);
       await loadEffective(effectiveWorkspaceId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载 MCP Hub / Skills 失败");
+      if (req === loadReqRef.current) {
+        setError(err instanceof Error ? err.message : "加载 MCP Hub / Skills 失败");
+      }
     } finally {
-      setLoading(false);
+      if (req === loadReqRef.current) {
+        setLoading(false);
+      }
     }
   }, [client, effectiveWorkspaceId, loadEffective]);
 
@@ -207,15 +220,21 @@ export function HubConsole({
 
   if (!open) return null;
 
-  const canWriteScope = (scope: HubScopeLevel) =>
-    scope === "space" ? canManageSpaceHub : canManageWorkspaceHub;
-
   const canWriteMcp = (s: McpServerRecord) => {
     if (s.scope === "space") return canManageSpaceHub;
     if (canManageSpaceHub) return true;
     return (
       canManageWorkspaceHub &&
       (!s.owner_member_id || s.owner_member_id === principal?.member_id)
+    );
+  };
+
+  const canWriteSkill = (sk: SkillRecord) => {
+    if (sk.scope === "space") return canManageSpaceHub;
+    if (canManageSpaceHub) return true;
+    return (
+      canManageWorkspaceHub &&
+      (!sk.created_by || sk.created_by === principal?.member_id)
     );
   };
 
@@ -770,11 +789,15 @@ export function HubConsole({
                         onChange={(e) => setSkillWorkspaceId(e.target.value)}
                         required
                       >
-                        {workspaces.map((w) => (
-                          <option key={w.id} value={w.id}>
-                            {w.name}
-                          </option>
-                        ))}
+                        {workspaces.length === 0 ? (
+                          <option value="">（请先注册 Git 仓库）</option>
+                        ) : (
+                          workspaces.map((w) => (
+                            <option key={w.id} value={w.id}>
+                              {w.name}
+                            </option>
+                          ))
+                        )}
                       </select>
                     )}
                     <select
@@ -842,7 +865,7 @@ export function HubConsole({
                   <div className="muted-empty">暂无已安装 Skills</div>
                 ) : (
                   skills.map((sk) => {
-                    const writable = canWriteScope(sk.scope);
+                    const writable = canWriteSkill(sk);
                     return (
                       <div key={sk.id} className="team-row" data-skill-id={sk.id}>
                         <div className="team-row-main">

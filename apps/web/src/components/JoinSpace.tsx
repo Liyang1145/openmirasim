@@ -22,6 +22,25 @@ export function invitationCode(): string {
   return new URLSearchParams(window.location.hash.slice(1)).get("join") ?? "";
 }
 
+/** Splits an invite URL such as `https://space.example/#join=omi_...` into origin + code. */
+export function parseInviteUrl(raw: string): { server: string; invite: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || isConnectCode(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const invite = new URLSearchParams(parsed.hash.replace(/^#/, "")).get("join")?.trim();
+  if (!invite) return null;
+  parsed.hash = "";
+  parsed.search = "";
+  const server = parsed.toString().replace(/\/+$/, "");
+  return { server, invite };
+}
+
 function readPending(): PendingJoin | null {
   try {
     const data = JSON.parse(sessionStorage.getItem(JOIN_KEY) ?? "null") as PendingJoin | null;
@@ -42,7 +61,7 @@ function secret(prefix: string) {
   return prefix + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function clearJoin() {
+export function clearJoin() {
   sessionStorage.removeItem(JOIN_KEY);
   if (invitationCode()) {
     const url = new URL(window.location.href);
@@ -61,19 +80,39 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
     const saved = readPending();
     return saved && (!invitationCode() || saved.code === invitationCode()) ? saved : null;
   });
-  // A connection code may carry the invite: the server field keeps the code alone.
+  // A connection code or invite URL may carry the invite: keep server and invite separate.
   const seed = (() => {
-    try { return isConnectCode(initialServerUrl) ? splitConnectCode(initialServerUrl) : null; }
-    catch { return null; }
+    try {
+      if (isConnectCode(initialServerUrl)) {
+        const split = splitConnectCode(initialServerUrl);
+        return { base: split.base, invite: split.invite };
+      }
+      const urlInvite = parseInviteUrl(initialServerUrl);
+      if (urlInvite) {
+        return { base: urlInvite.server, invite: urlInvite.invite };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   })();
   const [server, setServer] = useState(pending?.server || seed?.base || initialServerUrl);
-  const [code, setCode] = useState(invitationCode() || pending?.code || seed?.invite || "");
+  const [code, setCode] = useState(() => invitationCode() || pending?.code || seed?.invite || "");
   const [name, setName] = useState(pending?.name || "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState<"pending" | "denied" | "">("");
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
+  // Scrub `#join=` from the address bar once captured into state so the invite secret
+  // does not linger in browser history or leak via Referer/screenshots.
+  useEffect(() => {
+    if (invitationCode()) {
+      const url = new URL(window.location.href);
+      url.hash = "";
+      window.history.replaceState(window.history.state, "", url);
+    }
+  }, []);
 
   async function advance(event?: FormEvent) {
     event?.preventDefault();
@@ -113,8 +152,18 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
       if (request.signal.aborted) return;
       if (isTauriDesktop()) {
         const id = await computeProfileId(url);
-        await saveProfileTokenToKeychain(id, token);
-        if (viaGateway) await saveServerProfile({ id, name: "经网关的空间", serverUrl: url });
+        const saved = await saveProfileTokenToKeychain(id, token);
+        if (!saved) {
+          setError("保存访问令牌到系统安全存储失败，请重试");
+          return;
+        }
+        await saveServerProfile({
+          id,
+          name: viaGateway
+            ? "经网关的空间"
+            : url.replace(/^https?:\/\//i, "").slice(0, 28),
+          serverUrl: url,
+        });
       }
       if (await onConnect(net, token)) clearJoin();
     } catch (err) {

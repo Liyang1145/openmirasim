@@ -723,8 +723,19 @@ pub async fn run(args: AcpArgs) -> io::Result<()> {
         while let Some(frame) = frames.recv().await {
             let mut line = serde_json::to_vec(&frame)?;
             line.push(b'\n');
-            stdout.write_all(&line).await?;
-            stdout.flush().await?;
+            if let Err(err) = stdout.write_all(&line).await {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    // Caller closed stdout; let `bridge.serve()` finish remote cancel cleanup.
+                    break;
+                }
+                return Err(err);
+            }
+            if let Err(err) = stdout.flush().await {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(err);
+            }
         }
         io::Result::Ok(())
     };
