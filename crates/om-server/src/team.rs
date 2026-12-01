@@ -49,6 +49,10 @@ impl TeamService {
         self.orchestrator.db()
     }
 
+    pub(crate) fn orchestrator(&self) -> &Orchestrator {
+        &self.orchestrator
+    }
+
     pub(crate) async fn ready(&self) -> CoreResult<()> {
         self.ready
             .get_or_try_init(|| self.db().recover_team_work())

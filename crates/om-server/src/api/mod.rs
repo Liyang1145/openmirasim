@@ -7,7 +7,10 @@ mod agent_shares;
 mod artifacts;
 mod attention;
 pub mod auth;
+mod board;
 mod credits;
+mod discussions;
+mod files;
 pub mod hub;
 mod issues;
 pub mod local_guard;
@@ -31,7 +34,7 @@ use crate::scheduler::{Dispatcher, GoalRunner, Scheduler};
 use auth::{authenticate_secret, extract_bearer_token};
 use axum::body::Body;
 use axum::extract::{Extension, FromRef, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -134,6 +137,7 @@ pub(super) struct GatewayState {
     pub(super) dispatcher: Dispatcher,
     pub(super) hub: HubStore,
     pub(super) team: crate::team::TeamService,
+    pub(super) discussions: Arc<crate::discussions::DiscussionService>,
     pub(super) probe_cache: ProbeCache,
 }
 
@@ -195,6 +199,9 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .dispatcher
         .unwrap_or_else(|| Dispatcher::new(state.orchestrator.clone()));
     let hub = HubStore::new(ext.hub_store_path);
+    let team = crate::team::TeamService::new(state.orchestrator.clone());
+    let team_arc = Arc::new(team.clone());
+    let discussions = Arc::new(crate::discussions::DiscussionService::new(team_arc));
     let gw = GatewayState {
         app: state.clone(),
         auth,
@@ -205,7 +212,8 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         goals,
         dispatcher,
         hub,
-        team: crate::team::TeamService::new(state.orchestrator.clone()),
+        team,
+        discussions,
         probe_cache: Arc::new(tokio::sync::Mutex::new(None)),
     };
 
@@ -225,6 +233,9 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .route("/connect-code", get(get_connect_code))
         .merge(team_invites::authenticated())
         .merge(team::routes())
+        .merge(discussions::router())
+        .merge(board::router())
+        .merge(files::router())
         .merge(agent_shares::authenticated())
         .merge(artifacts::routes())
         .merge(attention::routes())
@@ -348,7 +359,11 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-file-name"),
+        ]);
     router = router.layer(cors);
 
     // Never log query strings (e.g. `/ws/events?token=...`) to avoid leaking access tokens.

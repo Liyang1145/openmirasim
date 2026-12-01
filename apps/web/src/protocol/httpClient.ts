@@ -1,9 +1,12 @@
+import type { BoardClient } from "./boardClient";
 import {
   computeBackoffMs,
   type EventSubscription,
   type EventSubscriptionHandlers,
   type OpenMirasimClient,
 } from "./client";
+import type { DiscussionsClient } from "./discussionsClient";
+import type { FilesClient } from "./filesClient";
 import { readJson, TeamClient } from "./teamClient";
 import {
   WIRE_PROTOCOL_VERSION,
@@ -101,6 +104,9 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
   readonly serverUrl: string;
   private readonly token: string;
   team?: TeamClient;
+  discussions?: DiscussionsClient;
+  board?: BoardClient;
+  files?: FilesClient;
 
   constructor(serverUrl: string, token: string) {
     this.serverUrl = serverUrl.replace(/\/+$/, "");
@@ -127,9 +133,16 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
 
   async connect(): Promise<ServerInfo> {
     await this.getMe();
-    const team = new TeamClient((path, init) => this.request(`/api/v1${path}`, init));
+    const team = new TeamClient(
+      (path, init) => this.request(`/api/v1${path}`, init),
+      this.serverUrl,
+      this.token,
+    );
     const overview = await team.overview().catch(() => null);
     this.team = overview && Array.isArray(overview.rooms) ? team : undefined;
+    this.discussions = this.team?.discussions;
+    this.board = this.team?.board;
+    this.files = this.team?.files;
     let serverVersion = "0.1.0";
     try {
       const res = await fetch(`${this.serverUrl}/healthz`);

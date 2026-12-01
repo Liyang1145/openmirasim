@@ -15,6 +15,9 @@ import type { TeamMessagePage } from "../generated/TeamMessagePage";
 import type { TeamOverview } from "../generated/TeamOverview";
 import type { TeamRoom } from "../generated/TeamRoom";
 import type { TeamTask } from "../generated/TeamTask";
+import { BoardClient } from "./boardClient";
+import { DiscussionsClient } from "./discussionsClient";
+import { FilesClient } from "./filesClient";
 import type { SessionSummary } from "./types";
 
 export type { CreateTeamInvite, PostTeamMessage, SaveTeamAssistant, SessionAccess, TeamAssistant,
@@ -34,7 +37,21 @@ export async function readJson<T>(response: Response): Promise<T> {
 }
 
 export class TeamClient {
-  constructor(readonly request: <T>(path: string, init?: RequestInit) => Promise<T>) {}
+  readonly discussions: DiscussionsClient;
+  readonly board: BoardClient;
+  readonly files?: FilesClient;
+
+  constructor(
+    readonly request: <T>(path: string, init?: RequestInit) => Promise<T>,
+    serverUrl?: string,
+    token?: string,
+  ) {
+    this.discussions = new DiscussionsClient(request);
+    this.board = new BoardClient(request);
+    if (serverUrl !== undefined && token !== undefined) {
+      this.files = new FilesClient(serverUrl, token, request);
+    }
+  }
 
   overview(signal?: AbortSignal) {
     return this.request<TeamOverview>("/team", { signal });
