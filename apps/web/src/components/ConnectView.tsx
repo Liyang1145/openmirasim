@@ -2,6 +2,7 @@ import {
   AlertCircle,
   BookmarkPlus,
   ClipboardPaste,
+  Globe,
   KeyRound,
   Laptop,
   Moon,
@@ -15,6 +16,8 @@ import {
   computeProfileId,
   deleteServerProfile,
   errorText,
+  getLocalServerConfig,
+  getLocalServerLanUrls,
   isConnectCode,
   isTauriDesktop,
   isTauriMobile,
@@ -24,9 +27,12 @@ import {
   LOCAL_PROFILE_ID,
   loadProfileTokenFromKeychain,
   normalizeServerUrl,
+  saveLocalServerConfig,
   saveProfileTokenToKeychain,
   saveServerProfile,
   startLocalServer,
+  type LocalServerBindMode,
+  type LocalServerConfig,
 } from "../desktop/tauriBridge";
 import type { ServerProfile } from "../protocol/types";
 import { clearJoin, hasJoinInProgress, JoinSpace, parseInviteUrl } from "./JoinSpace";
@@ -62,6 +68,10 @@ export function ConnectView({
   const mobileApp = isTauriMobile();
   const [joining, setJoining] = useState(hasJoinInProgress);
   const [startingLocal, setStartingLocal] = useState(false);
+  const [localConfig, setLocalConfig] = useState<LocalServerConfig | null>(null);
+  const [localBindMode, setLocalBindMode] = useState<LocalServerBindMode>("loopback");
+  const [localPort, setLocalPort] = useState("4939");
+  const [lanPreviewUrls, setLanPreviewUrls] = useState<string[]>([]);
   // A pasted connection code with an invite inside goes to the join form.
   const [joinSeed, setJoinSeed] = useState<string | null>(null);
   const [joinInviteSeed, setJoinInviteSeed] = useState<string | null>(null);
@@ -128,6 +138,23 @@ export function ConnectView({
     setLocalError(null);
     setStartingLocal(true);
     try {
+      const parsedPort = Number.parseInt(localPort.trim() || "4939", 10);
+      if (Number.isNaN(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+        setLocalError("监听端口必须是 0–65535 之间的整数");
+        return;
+      }
+      if (desktopMode && !mobileApp) {
+        const updated = await saveLocalServerConfig({
+          bindMode: localBindMode,
+          port: parsedPort,
+          spaceName: localConfig?.spaceName || "default",
+          autoStart: localConfig?.autoStart ?? false,
+          allowWebUi: localConfig?.allowWebUi ?? true,
+          gatewayUrl: localConfig?.gatewayUrl ?? null,
+          gatewayClientTicket: localConfig?.gatewayClientTicket ?? null,
+        });
+        setLocalConfig(updated);
+      }
       const { info, token: localToken } = await startLocalServer();
       if (info.needsUpgrade) {
         setLocalError(`本机服务端版本（API ${info.api}）与桌面端不一致，请更新 OpenMirasim`);
@@ -152,6 +179,29 @@ export function ConnectView({
         setLocalError(errorText(err, "读取服务器配置失败"));
       });
   }, []);
+
+  useEffect(() => {
+    if (!desktopMode || mobileApp) return;
+    void getLocalServerConfig().then((cfg) => {
+      if (!cfg) return;
+      setLocalConfig(cfg);
+      setLocalBindMode(cfg.bindMode);
+      setLocalPort(String(cfg.port));
+    });
+  }, [desktopMode, mobileApp]);
+
+  useEffect(() => {
+    if (!desktopMode || mobileApp || localBindMode !== "lan") {
+      setLanPreviewUrls([]);
+      return;
+    }
+    const parsedPort = Number.parseInt(localPort.trim() || "4939", 10);
+    if (Number.isNaN(parsedPort) || parsedPort <= 0 || parsedPort > 65535) {
+      setLanPreviewUrls([]);
+      return;
+    }
+    void getLocalServerLanUrls(parsedPort).then(setLanPreviewUrls);
+  }, [desktopMode, mobileApp, localBindMode, localPort]);
 
   const handleSelectProfile = async (profile: ServerProfile) => {
     // The local server's port changes between launches: start (or find) it instead.
@@ -296,7 +346,55 @@ export function ConnectView({
         </div>
 
         {!joining && desktopMode && !mobileApp && (
-          <div className="connect-actions" id="local-server-row">
+          <div className="local-host-card" id="local-server-row">
+            <div className="local-host-head">
+              <div className="local-host-title">
+                <Server size={14} />
+                <span>本机作为 OpenMirasim 服务端</span>
+              </div>
+              <div className="local-host-mode" role="group" aria-label="本机服务端监听范围">
+                <button
+                  type="button"
+                  aria-pressed={localBindMode === "loopback"}
+                  onClick={() => setLocalBindMode("loopback")}
+                >
+                  仅本机
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={localBindMode === "lan"}
+                  onClick={() => setLocalBindMode("lan")}
+                >
+                  局域网共享
+                </button>
+              </div>
+            </div>
+
+            {localBindMode === "lan" && (
+              <div className="local-host-lan-row">
+                <label className="local-host-port">
+                  <span>端口</span>
+                  <input
+                    className="input input-mono"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={localPort}
+                    onChange={(e) => setLocalPort(e.target.value)}
+                    aria-label="本机服务端监听端口"
+                  />
+                </label>
+                <div className="local-host-lan-hint">
+                  <Globe size={12} />
+                  <span>
+                    {lanPreviewUrls.length > 0
+                      ? `局域网访问：${lanPreviewUrls[0]}（含内置 Web 前端）`
+                      : `将监听 0.0.0.0:${localPort || "4939"}，同局域网设备可直接访问`}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               id="use-local-server-btn"
@@ -305,7 +403,13 @@ export function ConnectView({
               onClick={() => void handleUseLocal()}
             >
               <Laptop size={15} />
-              <span>{startingLocal ? "正在启动本机服务端…" : "使用本机服务端"}</span>
+              <span>
+                {startingLocal
+                  ? "正在启动本机服务端…"
+                  : localBindMode === "lan"
+                    ? "启动局域网服务端并进入"
+                    : "启动本机服务端并进入"}
+              </span>
             </button>
           </div>
         )}

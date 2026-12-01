@@ -257,14 +257,77 @@ export async function loadProfileTokenFromKeychain(
 /** Profile id of the om-server the desktop shell runs on this computer. */
 export const LOCAL_PROFILE_ID = "local";
 
+/** Network exposure mode for the embedded desktop `om-server`. */
+export type LocalServerBindMode = "loopback" | "lan";
+
+/** Persisted hosting configuration for the embedded desktop `om-server`. */
+export interface LocalServerConfig {
+  bindMode: LocalServerBindMode;
+  port: number;
+  spaceName: string;
+  autoStart: boolean;
+  allowWebUi: boolean;
+  gatewayUrl?: string | null;
+  gatewayClientTicket?: string | null;
+  hasGatewaySecret: boolean;
+  hasBundledBinary: boolean;
+}
+
+/** Input payload for updating persisted desktop `om-server` settings. */
+export interface SaveLocalServerConfigInput {
+  bindMode: LocalServerBindMode;
+  port: number;
+  spaceName: string;
+  autoStart: boolean;
+  allowWebUi: boolean;
+  gatewayUrl?: string | null;
+  gatewayClientTicket?: string | null;
+  gatewaySecret?: string | null;
+  clearGatewaySecret?: boolean;
+}
+
 /** What the desktop shell reports about the local om-server it started. */
 export interface LocalServerInfo {
   profileId: string;
   serverUrl: string;
+  listenAddr: string;
+  bindMode: LocalServerBindMode;
+  port: number;
+  lanUrls: string[];
+  connectCode?: string | null;
+  webUiEnabled: boolean;
   version: string;
   api: number;
   /** The server speaks an API version this client does not. */
   needsUpgrade: boolean;
+}
+
+export async function getLocalServerConfig(): Promise<LocalServerConfig | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  try {
+    return await tauri.invoke<LocalServerConfig>("get_local_server_config");
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLocalServerConfig(
+  input: SaveLocalServerConfigInput
+): Promise<LocalServerConfig> {
+  const tauri = getTauriInternals();
+  if (!tauri) throw new Error("本机服务端配置只能在桌面端保存");
+  return await tauri.invoke<LocalServerConfig>("save_local_server_config", { input });
+}
+
+export async function getLocalServerLanUrls(port: number): Promise<string[]> {
+  const tauri = getTauriInternals();
+  if (!tauri) return [];
+  try {
+    return await tauri.invoke<string[]>("get_local_server_lan_urls", { port });
+  } catch {
+    return [];
+  }
 }
 
 /**

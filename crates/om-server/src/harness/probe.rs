@@ -13,12 +13,47 @@ use tokio::process::Command;
 ///
 /// `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_CACHE_HOME` are intentionally excluded so host
 /// user credential caches are never implicitly exposed into agent subprocesses.
+#[cfg(not(windows))]
 pub const SAFE_BASE_ENV: &[&str] = &[
     "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "USER", "TERM",
 ];
 
+#[cfg(windows)]
+pub const SAFE_BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "OS",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TERM",
+];
+
 /// Minimal non-secret environment variables passed to `--version` binary probes.
+#[cfg(not(windows))]
 const PROBE_BASE_ENV: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"];
+
+#[cfg(windows)]
+const PROBE_BASE_ENV: &[&str] = &[
+    "PATH",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LANG",
+    "TERM",
+];
 
 /// Maximum stdout/stderr bytes captured from a version probe subprocess (64 KiB).
 const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
@@ -101,6 +136,15 @@ pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
         let candidate = dir.join(bin);
         if is_executable_file(&candidate) {
             return Some(candidate);
+        }
+        #[cfg(windows)]
+        if p.extension().is_none() {
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
+                let with_ext = dir.join(format!("{bin}{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
         }
     }
     None

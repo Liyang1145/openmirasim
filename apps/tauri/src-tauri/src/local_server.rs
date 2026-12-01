@@ -1,20 +1,22 @@
-//! A local `om-server` the desktop shell starts and watches (RFC: client connectivity,
-//! phase 1).
+//! A local `om-server` the desktop shell starts, configures, and supervises.
 //!
 //! The server runs as a child process, not inside the shell: a crash does not take the
 //! window down, it upgrades on its own, and the same binary runs headless servers.
 //!
-//! - It binds `127.0.0.1:0` and prints one `OM_READY {json}` line with the address the
-//!   system gave it (`OM_ANNOUNCE_READY=1`).
+//! - Supports both **loopback-only** (`127.0.0.1:<port>`) and **LAN Server Mode**
+//!   (`0.0.0.0:<port>`, default `4939`) so other devices on the network (or remote devices
+//!   via an optional `om-gateway` connection code) can connect directly to this desktop.
 //! - On a new database it writes the first Owner's device token to a `0600` file
 //!   (`OM_BOOTSTRAP_TOKEN_FILE`); the shell moves it into the OS keychain and deletes the
 //!   file, so nobody ever types or sees the token.
-//! - Its data lives under the app's data directory.
+//! - Its data lives under the app's data directory; optional gateway secrets live in the
+//!   OS keychain rather than plaintext JSON.
 //! - On exit the shell asks it to stop (SIGTERM on Unix) and kills it if it lingers.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -22,6 +24,10 @@ use std::time::{Duration, Instant};
 
 /// Profile id (and keychain entry) of the local server.
 pub const LOCAL_PROFILE_ID: &str = "local";
+/// Keychain entry storing the optional `OM_GATEWAY_SECRET` for the hosted local server.
+pub const GATEWAY_SECRET_KEYCHAIN_ID: &str = "local_gateway_secret";
+/// Default port when the desktop app runs as a local/LAN server.
+pub const DEFAULT_SERVER_PORT: u16 = 4939;
 /// The client-facing API version this shell speaks (`/healthz` `api`).
 pub const SUPPORTED_API: u32 = 1;
 /// Maximum number of local server log lines retained in memory.
@@ -32,12 +38,196 @@ const READY_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
+fn default_server_port() -> u16 {
+    DEFAULT_SERVER_PORT
+}
+
+fn default_space_name() -> String {
+    "default".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Network exposure mode for the embedded desktop `om-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BindMode {
+    /// Listen only on `127.0.0.1` (this machine only).
+    #[default]
+    Loopback,
+    /// Listen on `0.0.0.0` so LAN browsers and devices can connect directly.
+    Lan,
+}
+
+/// Persisted non-secret configuration for the desktop-hosted `om-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServerConfig {
+    #[serde(default)]
+    pub bind_mode: BindMode,
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+    #[serde(default = "default_space_name")]
+    pub space_name: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub allow_web_ui: bool,
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub gateway_client_ticket: Option<String>,
+}
+
+impl Default for LocalServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_mode: BindMode::Loopback,
+            port: DEFAULT_SERVER_PORT,
+            space_name: default_space_name(),
+            auto_start: false,
+            allow_web_ui: true,
+            gateway_url: None,
+            gateway_client_ticket: None,
+        }
+    }
+}
+
+/// Config snapshot returned to the frontend (never exposes secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalServerConfigPublic {
+    pub bind_mode: BindMode,
+    pub port: u16,
+    pub space_name: String,
+    pub auto_start: bool,
+    pub allow_web_ui: bool,
+    pub gateway_url: Option<String>,
+    pub gateway_client_ticket: Option<String>,
+    pub has_gateway_secret: bool,
+    pub has_bundled_binary: bool,
+}
+
+impl LocalServerConfig {
+    pub fn to_public(&self, has_gateway_secret: bool) -> LocalServerConfigPublic {
+        LocalServerConfigPublic {
+            bind_mode: self.bind_mode,
+            port: self.port,
+            space_name: self.space_name.clone(),
+            auto_start: self.auto_start,
+            allow_web_ui: self.allow_web_ui,
+            gateway_url: self.gateway_url.clone(),
+            gateway_client_ticket: self.gateway_client_ticket.clone(),
+            has_gateway_secret,
+            has_bundled_binary: server_binary().is_some(),
+        }
+    }
+
+    pub fn normalized(mut self) -> Result<Self, String> {
+        let space = self.space_name.trim().to_string();
+        if space.chars().any(char::is_control) || space.len() > 64 {
+            return Err("空间名称不能包含控制字符，且长度不能超过 64".into());
+        }
+        self.space_name = if space.is_empty() {
+            default_space_name()
+        } else {
+            space
+        };
+
+        self.gateway_url = self
+            .gateway_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        if let Some(url) = &self.gateway_url
+            && !(url.starts_with("wss://") || url.starts_with("ws://"))
+        {
+            return Err("中继网关地址必须以 wss://（或本地测试用 ws://）开头".into());
+        }
+
+        self.gateway_client_ticket = self
+            .gateway_client_ticket
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if let Some(ticket) = &self.gateway_client_ticket
+            && (ticket.chars().any(char::is_control) || ticket.len() > 256)
+        {
+            return Err("网关客户端票据格式无效".into());
+        }
+
+        Ok(self)
+    }
+
+    pub fn bind_addr_string(&self) -> String {
+        match self.bind_mode {
+            BindMode::Loopback => format!("127.0.0.1:{}", self.port),
+            BindMode::Lan => format!("0.0.0.0:{}", self.port),
+        }
+    }
+}
+
+/// Frontend payload for updating persisted local server settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveLocalServerConfigInput {
+    pub bind_mode: BindMode,
+    pub port: u16,
+    #[serde(default = "default_space_name")]
+    pub space_name: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub allow_web_ui: bool,
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub gateway_client_ticket: Option<String>,
+    /// Optional new gateway secret to persist in OS keychain.
+    #[serde(default)]
+    pub gateway_secret: Option<String>,
+    /// Set to `true` to delete any stored gateway secret from OS keychain.
+    #[serde(default)]
+    pub clear_gateway_secret: bool,
+}
+
+impl SaveLocalServerConfigInput {
+    pub fn into_config(self) -> Result<(LocalServerConfig, Option<String>, bool), String> {
+        let secret = self
+            .gateway_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clear = self.clear_gateway_secret;
+        let cfg = LocalServerConfig {
+            bind_mode: self.bind_mode,
+            port: self.port,
+            space_name: self.space_name,
+            auto_start: self.auto_start,
+            allow_web_ui: self.allow_web_ui,
+            gateway_url: self.gateway_url,
+            gateway_client_ticket: self.gateway_client_ticket,
+        }
+        .normalized()?;
+        Ok((cfg, secret, clear))
+    }
+}
+
+/// Runtime options passed to [`LocalServer::start_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct LocalServerLaunchOptions {
+    pub config: LocalServerConfig,
+    pub gateway_secret: Option<String>,
+    pub static_dir: Option<PathBuf>,
+}
+
 /// The `OM_READY` line's payload.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Ready {
     pub addr: String,
     pub version: String,
     pub api: u32,
+    #[serde(default)]
+    pub connect_code: Option<String>,
 }
 
 /// What the web UI gets back.
@@ -45,17 +235,141 @@ pub struct Ready {
 #[serde(rename_all = "camelCase")]
 pub struct LocalServerInfo {
     pub profile_id: String,
+    /// Loopback URL the desktop shell itself connects to (`http://127.0.0.1:<port>`).
     pub server_url: String,
+    /// Actual bound socket address reported by `om-server` (`127.0.0.1:4939` or `0.0.0.0:4939`).
+    pub listen_addr: String,
+    pub bind_mode: BindMode,
+    pub port: u16,
+    /// Reachable LAN HTTP URLs when `bind_mode == BindMode::Lan`.
+    pub lan_urls: Vec<String>,
+    /// Gateway `omc1.` connection code when a relay gateway is configured.
+    pub connect_code: Option<String>,
+    /// Whether `om-server` is serving the bundled Web UI static assets for browser clients.
+    pub web_ui_enabled: bool,
     pub version: String,
     pub api: u32,
     /// The server speaks an API version this shell does not.
     pub needs_upgrade: bool,
 }
 
+/// Loads persisted local server settings, falling back to [`LocalServerConfig::default`].
+pub fn load_config(path: &Path) -> LocalServerConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return LocalServerConfig::default();
+    };
+    serde_json::from_str::<LocalServerConfig>(&raw)
+        .ok()
+        .and_then(|c| c.normalized().ok())
+        .unwrap_or_default()
+}
+
+/// Persists non-secret local server settings atomically (`0600` on Unix).
+pub fn save_config(path: &Path, config: &LocalServerConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("serialize local server config failed: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("write temp config failed: {e}"))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("flush temp config failed: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| format!("replace config file failed: {e}"))
+}
+
 /// Reads an `OM_READY {json}` line; anything else is a log line.
 pub fn parse_ready_line(line: &str) -> Option<Ready> {
     let json = line.trim().strip_prefix("OM_READY ")?;
     serde_json::from_str(json).ok()
+}
+
+/// Normalizes an announced socket address into a loopback URL safe for the desktop WebView,
+/// plus the resolved bound port.
+pub fn client_url_and_port(bound_addr: &str) -> (String, u16) {
+    if let Ok(sock) = bound_addr.parse::<SocketAddr>() {
+        let port = sock.port();
+        if sock.ip().is_unspecified() {
+            return (format!("http://127.0.0.1:{port}"), port);
+        }
+        return (format!("http://{sock}"), port);
+    }
+    let port = bound_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_SERVER_PORT);
+    (format!("http://{bound_addr}"), port)
+}
+
+/// Discovers non-loopback local IPv4 addresses via zero-packet kernel UDP route lookups.
+pub fn detect_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let probes = [
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+    ];
+    let mut ips: Vec<Ipv4Addr> = Vec::new();
+    for target in probes {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+            let ip = *v4.ip();
+            if !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_link_local()
+                && !ips.contains(&ip)
+            {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
+/// Formats detected local IPv4 addresses into clickable HTTP URLs for `port`.
+pub fn format_lan_urls(port: u16) -> Vec<String> {
+    if port == 0 {
+        return Vec::new();
+    }
+    detect_lan_ipv4s()
+        .into_iter()
+        .map(|ip| format!("http://{ip}:{port}"))
+        .collect()
+}
+
+/// Resolves the bundled static Web UI directory (for `OM_STATIC_DIR`) if available.
+pub fn resolve_bundled_web_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join("web"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("web"));
+        candidates.push(dir.join("resources").join("web"));
+    }
+    candidates.push(PathBuf::from("apps/web/dist"));
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("index.html").is_file())
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -153,11 +467,23 @@ pub struct LocalServer {
 }
 
 impl LocalServer {
-    /// Starts the server (or returns the one already running) and, on its first start,
-    /// moves its Owner token into the keychain under [`LOCAL_PROFILE_ID`].
+    /// Starts the server using default loopback options.
     pub fn start(
         &self,
         data_root: &Path,
+        save_token: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<LocalServerInfo, String> {
+        let mut opts = LocalServerLaunchOptions::default();
+        opts.config.port = 0;
+        self.start_with_options(data_root, &opts, save_token)
+    }
+
+    /// Starts the server with explicit hosting options (loopback or LAN, fixed port,
+    /// optional bundled Web UI static hosting, and optional gateway relay).
+    pub fn start_with_options(
+        &self,
+        data_root: &Path,
+        options: &LocalServerLaunchOptions,
         save_token: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<LocalServerInfo, String> {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,8 +495,10 @@ impl LocalServer {
             }
         }
         let binary = server_binary().ok_or_else(|| {
-            "this build has no bundled om-server (set OM_SERVER_BIN during development)".to_string()
+            "当前构建未内置 om-server 服务端程序（开发模式可设置 OM_SERVER_BIN 环境变量）"
+                .to_string()
         })?;
+        let config = options.config.clone().normalized()?;
         let data_dir = ensure_server_data_dir(data_root)?;
         let token_file = data_root.join("owner.token");
         // Clear any leftover bootstrap token file before a brand-new database initializes
@@ -179,17 +507,49 @@ impl LocalServer {
             let _ = std::fs::remove_file(&token_file);
         }
 
+        let bind_addr = config.bind_addr_string();
         let mut cmd = Command::new(&binary);
-        cmd.env("OM_BIND", "127.0.0.1:0")
+        cmd.env("OM_BIND", &bind_addr)
             .env("OM_ANNOUNCE_READY", "1")
             .env("OM_DATA_DIR", &data_dir)
+            .env("OM_SPACE_NAME", &config.space_name)
             .env("OM_BOOTSTRAP_TOKEN_FILE", &token_file)
-            // A loopback server may run agents without bubblewrap (macOS, Windows, or a
-            // Linux without it); sessions still pick bwrap where it works.
+            // Desktop hosts (Windows/macOS or Linux without bubblewrap) allow direct sandbox;
+            // sessions still pick bubblewrap automatically where it works.
             .env("OM_ALLOW_DIRECT_SANDBOX", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+
+        if config.bind_mode == BindMode::Lan {
+            cmd.env("OM_ALLOW_DIRECT_SANDBOX_LAN", "1");
+        }
+
+        let web_ui_enabled = if config.allow_web_ui
+            && let Some(static_dir) = &options.static_dir
+            && static_dir.join("index.html").is_file()
+        {
+            cmd.env("OM_STATIC_DIR", static_dir);
+            true
+        } else {
+            false
+        };
+
+        if let Some(gw_url) = &config.gateway_url {
+            let secret = options
+                .gateway_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("请同时配置中继网关 Secret")?;
+            cmd.env("OM_GATEWAY_URL", gw_url)
+                .env("OM_GATEWAY_SECRET", secret)
+                .env("OM_UNSAFE_ALLOW_DIRECT_WITH_GATEWAY", "1");
+            if let Some(ticket) = &config.gateway_client_ticket {
+                cmd.env("OM_GATEWAY_CLIENT_TICKET", ticket);
+            }
+        }
+
         #[cfg(debug_assertions)]
         if std::env::var_os("OM_CORS_ORIGIN").is_none() {
             cmd.env("OM_CORS_ORIGIN", "http://127.0.0.1:5173");
@@ -248,9 +608,22 @@ impl LocalServer {
             let _ = std::fs::remove_file(&token_file);
         }
 
+        let (server_url, bound_port) = client_url_and_port(&ready.addr);
+        let lan_urls = if config.bind_mode == BindMode::Lan {
+            format_lan_urls(bound_port)
+        } else {
+            Vec::new()
+        };
+
         let info = LocalServerInfo {
             profile_id: LOCAL_PROFILE_ID.into(),
-            server_url: format!("http://{}", ready.addr),
+            server_url,
+            listen_addr: ready.addr,
+            bind_mode: config.bind_mode,
+            port: bound_port,
+            lan_urls,
+            connect_code: ready.connect_code,
+            web_ui_enabled,
             version: ready.version,
             api: ready.api,
             needs_upgrade: ready.api != SUPPORTED_API,
@@ -309,8 +682,20 @@ impl LocalServer {
         data_root: &Path,
         save_token: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<LocalServerInfo, String> {
+        let mut opts = LocalServerLaunchOptions::default();
+        opts.config.port = 0;
+        self.restart_with_options(data_root, &opts, save_token)
+    }
+
+    /// Stops any currently running local server cleanly and starts it with `options`.
+    pub fn restart_with_options(
+        &self,
+        data_root: &Path,
+        options: &LocalServerLaunchOptions,
+        save_token: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<LocalServerInfo, String> {
         self.stop();
-        self.start(data_root, save_token)
+        self.start_with_options(data_root, options, save_token)
     }
 
     /// Returns up to `limit` most recent captured server log lines in chronological order.
@@ -375,6 +760,18 @@ mod tests {
                 addr: "127.0.0.1:38877".into(),
                 version: "0.1.0".into(),
                 api: 1,
+                connect_code: None,
+            })
+        );
+        assert_eq!(
+            parse_ready_line(
+                r#"OM_READY {"addr":"0.0.0.0:4939","version":"0.1.0","api":1,"connect_code":"omc1.abc"}"#
+            ),
+            Some(Ready {
+                addr: "0.0.0.0:4939".into(),
+                version: "0.1.0".into(),
+                api: 1,
+                connect_code: Some("omc1.abc".into()),
             })
         );
         assert_eq!(
@@ -382,6 +779,52 @@ mod tests {
             None
         );
         assert_eq!(parse_ready_line("OM_READY not json"), None);
+    }
+
+    #[test]
+    fn normalizes_unspecified_bind_addr_to_loopback_client_url() {
+        assert_eq!(
+            client_url_and_port("0.0.0.0:4939"),
+            ("http://127.0.0.1:4939".into(), 4939)
+        );
+        assert_eq!(
+            client_url_and_port("[::]:4940"),
+            ("http://127.0.0.1:4940".into(), 4940)
+        );
+        assert_eq!(
+            client_url_and_port("127.0.0.1:38877"),
+            ("http://127.0.0.1:38877".into(), 38877)
+        );
+    }
+
+    #[test]
+    fn config_round_trips_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local-server-config.json");
+        assert_eq!(load_config(&path), LocalServerConfig::default());
+
+        let cfg = LocalServerConfig {
+            bind_mode: BindMode::Lan,
+            port: 4939,
+            space_name: " My Win Server ".into(),
+            auto_start: true,
+            allow_web_ui: true,
+            gateway_url: Some(" wss://gw.example.com ".into()),
+            gateway_client_ticket: Some(" ticket-1 ".into()),
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(cfg.space_name, "My Win Server");
+        assert_eq!(cfg.bind_addr_string(), "0.0.0.0:4939");
+        assert_eq!(cfg.gateway_url.as_deref(), Some("wss://gw.example.com"));
+        save_config(&path, &cfg).unwrap();
+        assert_eq!(load_config(&path), cfg);
+
+        let bad_gw = LocalServerConfig {
+            gateway_url: Some("https://not-ws.example.com".into()),
+            ..Default::default()
+        };
+        assert!(bad_gw.normalized().is_err());
     }
 
     #[test]
@@ -432,7 +875,7 @@ mod tests {
         let script = dir.path().join("fake-om-server");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho 'starting'\nprintf 'omt_secret\\n' > \"$OM_BOOTSTRAP_TOKEN_FILE\"\necho 'OM_READY {\"addr\":\"127.0.0.1:41234\",\"version\":\"9.9.9\",\"api\":1}'\nexec sleep 30\n",
+            "#!/bin/sh\necho 'starting'\nprintf 'omt_secret\\n' > \"$OM_BOOTSTRAP_TOKEN_FILE\"\necho 'OM_READY {\"addr\":\"0.0.0.0:41234\",\"version\":\"9.9.9\",\"api\":1}'\nexec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -441,13 +884,25 @@ mod tests {
 
         let server = LocalServer::default();
         let saved = Mutex::new(None);
+        let opts = LocalServerLaunchOptions {
+            config: LocalServerConfig {
+                bind_mode: BindMode::Lan,
+                port: 41234,
+                ..Default::default()
+            },
+            gateway_secret: None,
+            static_dir: None,
+        };
         let info = server
-            .start(dir.path(), |t| {
+            .start_with_options(dir.path(), &opts, |t| {
                 *saved.lock().unwrap() = Some(t.to_string());
                 Ok(())
             })
             .unwrap();
         assert_eq!(info.server_url, "http://127.0.0.1:41234");
+        assert_eq!(info.listen_addr, "0.0.0.0:41234");
+        assert_eq!(info.bind_mode, BindMode::Lan);
+        assert_eq!(info.port, 41234);
         assert_eq!(info.profile_id, LOCAL_PROFILE_ID);
         assert!(!info.needs_upgrade);
         assert_eq!(saved.lock().unwrap().as_deref(), Some("omt_secret"));
@@ -458,13 +913,15 @@ mod tests {
         assert!(dir.path().join("server").is_dir());
         // A second start returns the running one.
         let again = server
-            .start(dir.path(), |_| panic!("no new token"))
+            .start_with_options(dir.path(), &opts, |_| panic!("no new token"))
             .unwrap();
         assert_eq!(again.server_url, info.server_url);
         assert!(server.status().is_some());
         let logs = server.read_logs(10);
         assert!(logs.iter().any(|l| l == "[stdout] starting"));
-        let restarted = server.restart(dir.path(), |_| Ok(())).unwrap();
+        let restarted = server
+            .restart_with_options(dir.path(), &opts, |_| Ok(()))
+            .unwrap();
         assert_eq!(restarted.server_url, info.server_url);
         assert!(server.status().is_some());
         server.stop();

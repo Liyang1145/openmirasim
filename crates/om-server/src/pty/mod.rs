@@ -51,6 +51,19 @@ pub struct PtyConfig {
 
 impl Default for PtyConfig {
     fn default() -> Self {
+        #[cfg(windows)]
+        let default_shell = {
+            let ps = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if ps.is_file() {
+                ps.to_string_lossy().into_owned()
+            } else {
+                std::env::var("COMSPEC")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "cmd.exe".into())
+            }
+        };
+        #[cfg(not(windows))]
         let default_shell = if Path::new("/bin/bash").is_file() {
             "/bin/bash".into()
         } else {
@@ -347,6 +360,21 @@ impl PtyManager {
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
             .env("PS1", "openmirasim$ ");
+        #[cfg(windows)]
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "OS",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                base_cmd = base_cmd.env(key, val);
+            }
+        }
 
         let sb_spec = SandboxSpec {
             writable_paths: vec![workdir.clone()],

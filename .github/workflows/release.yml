@@ -169,22 +169,34 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/tauri/src-tauri
+          workspaces: |
+            .
+            apps/tauri/src-tauri
 
       - name: Install dependencies & build Web frontend
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @openmirasim/web build
 
+      - name: Build bundled Windows om-server.exe sidecar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p om-server --bin om-server
+          $binDir = "apps/tauri/src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item "target/release/om-server.exe" "$binDir/om-server-x86_64-pc-windows-msvc.exe"
+          Get-Item "$binDir/om-server-x86_64-pc-windows-msvc.exe" | Format-Table Name, Length -AutoSize
+
       - name: Run Windows Tauri Rust tests
         run: cargo test --manifest-path apps/tauri/src-tauri/Cargo.toml
 
-      - name: Build Windows Tauri client & NSIS installer (.exe)
+      - name: Build Windows Tauri client + bundled server NSIS installer (.exe)
         working-directory: apps/tauri
         shell: pwsh
-        run: pnpm dlx @tauri-apps/cli@^2 build --bundles nsis --ci
+        run: pnpm dlx @tauri-apps/cli@^2 build --bundles nsis --config src-tauri/tauri.bundled.conf.json --ci
 
-      - name: Collect Windows .exe release assets
+      - name: Collect Windows .exe installer & portable bundle
         shell: pwsh
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
@@ -200,18 +212,48 @@ jobs:
           Copy-Item $nsisInstaller.FullName $setupOut
 
           $portableBin = "apps/tauri/src-tauri/target/release/openmirasim-desktop.exe"
+          $serverBin = "target/release/om-server.exe"
           if (-not (Test-Path $portableBin)) {
             throw "Portable binary not found at $portableBin"
           }
-          $portableOut = "dist/OpenMirasim-$env:RELEASE_TAG-windows-x64-portable.exe"
-          Copy-Item $portableBin $portableOut
+          if (-not (Test-Path $serverBin)) {
+            throw "Server binary not found at $serverBin"
+          }
+
+          $stage = "dist/OpenMirasim-$env:RELEASE_TAG-windows-x64-portable"
+          New-Item -ItemType Directory -Force -Path "$stage/web" | Out-Null
+          Copy-Item $portableBin "$stage/OpenMirasim.exe"
+          Copy-Item $serverBin "$stage/om-server.exe"
+          Copy-Item -Recurse -Force "apps/web/dist/*" "$stage/web/"
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$stage/" }
+          @'
+          OpenMirasim Windows x64 Portable (Client + Built-in Server)
+          ===========================================================
+
+          Files:
+            - OpenMirasim.exe  Desktop client (double-click to run)
+            - om-server.exe    Built-in server supervised automatically by OpenMirasim.exe
+            - web/             Built-in Web UI served to LAN browsers in Server Mode
+
+          How to use as a Server:
+            1. Launch OpenMirasim.exe
+            2. Choose "局域网共享" (LAN Server Mode, default port 4939) and click Start
+            3. Share the displayed http://<LAN-IP>:4939 URL with phones/browsers on the same LAN,
+               or configure an om-gateway relay in Server Settings for remote Android access.
+          '@ | Set-Content -Path "$stage/QUICKSTART.txt" -Encoding UTF8
+
+          $zipOut = "dist/OpenMirasim-$env:RELEASE_TAG-windows-x64-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipOut -Force
+          Remove-Item -Recurse -Force $stage
 
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: dist/OpenMirasim-*-windows-x64-*.exe
+          path: |
+            dist/OpenMirasim-*-windows-x64-setup.exe
+            dist/OpenMirasim-*-windows-x64-portable.zip
           if-no-files-found: error
 
   android-apk:
@@ -403,8 +445,8 @@ jobs:
           | 平台 | 文件 | 说明 |
           | --- | --- | --- |
           | **Linux (x86_64)** | \`openmirasim-${RELEASE_TAG}-linux-x86_64.tar.gz\` | 服务端与命令行完整二进制包（含 \`om-server\`、\`om-cli\`、\`om-gateway\`、\`om-gui-bridge\` 及预构建 Web 前端 \`web/\`） |
-          | **Windows (x64 安装版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-setup.exe\` | Tauri v2 桌面端 NSIS 安装包（无边框自定义标题栏、Windows 11 Mica 材质、系统托盘） |
-          | **Windows (x64 便携版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-portable.exe\` | 单文件绿色便携版 Windows 桌面客户端（无需安装） |
+          | **Windows (x64 安装版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-setup.exe\` | Tauri v2 桌面端 NSIS 安装包（内置 \`om-server.exe\` 服务端与 \`web/\` 前端，支持一键本机/局域网服务端模式、Mica 材质与系统托盘） |
+          | **Windows (x64 便携版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-portable.zip\` | 解压即用绿色便携包（含 \`OpenMirasim.exe\` + 内置 \`om-server.exe\` + \`web/\`，同样完整支持服务端模式） |
           | **Android (ARM64)** | \`OpenMirasim-${RELEASE_TAG}-android-arm64.apk\` | Android ARM64 客户端安装包（已对齐并签名，可直接侧载安装；适配顶部状态栏安全区与暗/亮双主题） |
           | **校验和** | \`SHA256SUMS.txt\` | 全部发布包 SHA-256 校验值 |
 

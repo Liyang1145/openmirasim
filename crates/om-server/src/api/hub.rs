@@ -512,14 +512,29 @@ fn resolve_command_on_path(cmd: &str) -> Option<PathBuf> {
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
-    if p.is_absolute() || cmd.contains('/') {
+    if p.is_absolute() || cmd.contains('/') || cmd.contains('\\') {
         return (p.is_absolute() && is_executable_file(p)).then(|| p.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(cmd))
-        .find(|candidate| is_executable_file(candidate))
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(cmd);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if p.extension().is_none() {
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
+                let with_ext = dir.join(format!("{cmd}{ext}"));
+                if is_executable_file(&with_ext) {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Thread-safe, optionally file-backed two-tier MCP Hub & Skills registry.

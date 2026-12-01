@@ -9,7 +9,10 @@ pub mod local_server;
 pub mod profiles;
 pub mod window_chrome;
 
-use local_server::{LocalServer, LocalServerInfo};
+use local_server::{
+    LocalServer, LocalServerConfigPublic, LocalServerInfo, LocalServerLaunchOptions,
+    SaveLocalServerConfigInput,
+};
 use profiles::{
     ServerProfile, delete_token_from_keychain, load_profiles, load_token_from_keychain,
     remove_profile, save_token_in_keychain, upsert_profile,
@@ -46,6 +49,28 @@ fn profiles_path(app: &AppHandle) -> Result<PathBuf, String> {
         .app_config_dir()
         .map_err(|e| format!("failed to resolve app config dir: {e}"))?;
     Ok(dir.join("profiles.json"))
+}
+
+fn local_server_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("failed to resolve app config dir: {e}"))?;
+    Ok(dir.join("local-server-config.json"))
+}
+
+fn build_launch_options(app: &AppHandle, config_path: &Path) -> LocalServerLaunchOptions {
+    let config = local_server::load_config(config_path);
+    let gateway_secret = load_token_from_keychain(local_server::GATEWAY_SECRET_KEYCHAIN_ID)
+        .ok()
+        .flatten();
+    let res_dir = app.path().resource_dir().ok();
+    let static_dir = local_server::resolve_bundled_web_dir(res_dir.as_deref());
+    LocalServerLaunchOptions {
+        config,
+        gateway_secret,
+        static_dir,
+    }
 }
 
 fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
@@ -167,12 +192,61 @@ async fn load_profile_token(profile_id: String) -> Result<Option<String>, String
 
 #[tauri::command]
 async fn delete_profile_token(profile_id: String) -> Result<(), String> {
-    if profile_id == local_server::LOCAL_PROFILE_ID {
-        return Err("cannot delete the local server owner token".into());
+    if profile_id == local_server::LOCAL_PROFILE_ID
+        || profile_id == local_server::GATEWAY_SECRET_KEYCHAIN_ID
+    {
+        return Err("cannot delete the local server managed secret".into());
     }
     tauri::async_runtime::spawn_blocking(move || delete_token_from_keychain(&profile_id))
         .await
         .map_err(|e| format!("delete token task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_local_server_config(app: AppHandle) -> Result<LocalServerConfigPublic, String> {
+    let cfg_path = local_server_config_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = local_server::load_config(&cfg_path);
+        let has_secret = load_token_from_keychain(local_server::GATEWAY_SECRET_KEYCHAIN_ID)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+        cfg.to_public(has_secret)
+    })
+    .await
+    .map_err(|e| format!("load local server config task failed: {e}"))
+}
+
+#[tauri::command]
+async fn save_local_server_config(
+    app: AppHandle,
+    input: SaveLocalServerConfigInput,
+) -> Result<LocalServerConfigPublic, String> {
+    if cfg!(mobile) {
+        return Err("本机服务端设置仅在桌面端支持".into());
+    }
+    let cfg_path = local_server_config_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (cfg, secret, clear_secret) = input.into_config()?;
+        local_server::save_config(&cfg_path, &cfg)?;
+        if clear_secret {
+            let _ = delete_token_from_keychain(local_server::GATEWAY_SECRET_KEYCHAIN_ID);
+        } else if let Some(sec) = secret {
+            save_token_in_keychain(local_server::GATEWAY_SECRET_KEYCHAIN_ID, &sec)?;
+        }
+        let has_secret = load_token_from_keychain(local_server::GATEWAY_SECRET_KEYCHAIN_ID)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
+        Ok(cfg.to_public(has_secret))
+    })
+    .await
+    .map_err(|e| format!("save local server config task failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_local_server_lan_urls(port: u16) -> Vec<String> {
+    local_server::format_lan_urls(port)
 }
 
 /// Starts (or returns) the local om-server this shell supervises. On its first start the
@@ -187,9 +261,11 @@ async fn start_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
         .app_data_dir()
         .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
     let profiles = profiles_path(&app)?;
+    let cfg_path = local_server_config_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let opts = build_launch_options(&app, &cfg_path);
         let server = app.state::<LocalServer>();
-        let info = server.start(&root, |token| {
+        let info = server.start_with_options(&root, &opts, |token| {
             save_token_in_keychain(local_server::LOCAL_PROFILE_ID, token)
         })?;
         upsert_local_profile(&profiles, &info)?;
@@ -201,7 +277,7 @@ async fn start_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
     .map_err(|e| format!("start local server task failed: {e}"))?
 }
 
-/// Stops any running local om-server and starts a fresh instance.
+/// Stops any running local om-server and starts a fresh instance with the saved config.
 #[tauri::command]
 async fn restart_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
     if cfg!(mobile) {
@@ -212,9 +288,11 @@ async fn restart_local_server(app: AppHandle) -> Result<LocalServerInfo, String>
         .app_data_dir()
         .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
     let profiles = profiles_path(&app)?;
+    let cfg_path = local_server_config_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let opts = build_launch_options(&app, &cfg_path);
         let server = app.state::<LocalServer>();
-        let info = server.restart(&root, |token| {
+        let info = server.restart_with_options(&root, &opts, |token| {
             save_token_in_keychain(local_server::LOCAL_PROFILE_ID, token)
         })?;
         upsert_local_profile(&profiles, &info)?;
@@ -605,6 +683,29 @@ pub fn run() {
                     chrome.record_window_setup(&caps);
                 }
                 build_tray(app)?;
+                if local_server::server_binary().is_some()
+                    && let Ok(cfg_path) = local_server_config_path(app.handle())
+                    && local_server::load_config(&cfg_path).auto_start
+                    && let Ok(root) = app.path().app_data_dir()
+                    && let Ok(profiles) = profiles_path(app.handle())
+                {
+                    let handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        let opts = build_launch_options(&handle, &cfg_path);
+                        let server = handle.state::<LocalServer>();
+                        match server.start_with_options(&root, &opts, |token| {
+                            save_token_in_keychain(local_server::LOCAL_PROFILE_ID, token)
+                        }) {
+                            Ok(info) => {
+                                let _ = upsert_local_profile(&profiles, &info);
+                                let _ = handle.emit("om://local-server-changed", &info);
+                            }
+                            Err(err) => {
+                                eprintln!("[om-server] auto-start failed: {err}");
+                            }
+                        }
+                    });
+                }
             }
             Ok(())
         })
@@ -630,6 +731,9 @@ pub fn run() {
             delete_profile_token,
             send_native_notification,
             update_tray_badge,
+            get_local_server_config,
+            save_local_server_config,
+            get_local_server_lan_urls,
             start_local_server,
             restart_local_server,
             local_server_status,

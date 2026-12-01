@@ -223,11 +223,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("invalid OM_BIND `{bind_raw}`: {e}"))?;
 
     let allow_direct_sandbox = env_flag("OM_ALLOW_DIRECT_SANDBOX");
+    let allow_direct_lan = env_flag("OM_ALLOW_DIRECT_SANDBOX_LAN");
     if allow_direct_sandbox && !bind_addr.ip().is_loopback() {
-        return Err(
-            "refusing to start: OM_ALLOW_DIRECT_SANDBOX=1 is only permitted on loopback binds"
-                .into(),
-        );
+        if allow_direct_lan {
+            tracing::warn!(
+                bind = %bind_addr,
+                "OM_ALLOW_DIRECT_SANDBOX_LAN=1 enabled: direct host execution is exposed to non-loopback clients (protected by HostPolicy + Bearer RBAC)"
+            );
+        } else {
+            return Err(
+                "refusing to start: OM_ALLOW_DIRECT_SANDBOX=1 is only permitted on loopback binds (set OM_ALLOW_DIRECT_SANDBOX_LAN=1 to explicitly allow LAN/host serving without bubblewrap)"
+                    .into(),
+            );
+        }
     }
 
     let data_dir = PathBuf::from(std::env::var("OM_DATA_DIR").unwrap_or_else(|_| "./data".into()));
@@ -461,6 +469,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let mut announced_connect_code: Option<String> = None;
     if let Some(gateway) = env_non_empty("OM_GATEWAY_URL") {
         if allow_direct_sandbox && !env_flag("OM_UNSAFE_ALLOW_DIRECT_WITH_GATEWAY") {
             return Err(
@@ -480,6 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ticket = env_non_empty("OM_GATEWAY_CLIENT_TICKET");
         let code = key.connect_code_with_ticket(&gateway, ticket.as_deref());
         tracing::info!(host = %key.host_id(), gateway = %gateway, "connection code: {code}");
+        announced_connect_code = Some(code.clone());
         om_server::api::set_connect_code(code);
         // The tunnel arrives on loopback, whatever address the server listens on.
         let target = if local_addr.ip().is_unspecified() || local_addr.ip().is_loopback() {
@@ -502,6 +512,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "addr": local_addr.to_string(),
                 "version": env!("CARGO_PKG_VERSION"),
                 "api": om_server::api::API_VERSION,
+                "connect_code": announced_connect_code,
             })
         );
         use std::io::Write as _;

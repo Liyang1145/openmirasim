@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getDesktopCapabilities,
+  getLocalServerConfig,
+  getLocalServerLanUrls,
   getLocalServerStatus,
   openLocalDataDir,
   quitApp,
   readLocalServerLogs,
   restartLocalServer,
+  saveLocalServerConfig,
   sendNativeDesktopNotification,
   setCloseBehavior,
   setWindowTheme,
@@ -34,6 +37,8 @@ describe("tauriBridge desktop shell commands", () => {
     expect(await windowToggleMaximize()).toBe(false);
     expect(await windowIsMaximized()).toBe(false);
     expect(await getLocalServerStatus()).toBeNull();
+    expect(await getLocalServerConfig()).toBeNull();
+    expect(await getLocalServerLanUrls(4939)).toEqual([]);
     expect(await readLocalServerLogs()).toEqual([]);
     expect(await sendNativeDesktopNotification("Title", "Body", "#/chat/s1")).toBe(false);
   });
@@ -55,11 +60,32 @@ describe("tauriBridge desktop shell commands", () => {
         case "restart_local_server":
           return {
             profileId: "local",
-            serverUrl: "http://127.0.0.1:38877",
+            serverUrl: "http://127.0.0.1:4939",
+            listenAddr: "0.0.0.0:4939",
+            bindMode: "lan",
+            port: 4939,
+            lanUrls: ["http://192.168.1.42:4939"],
+            connectCode: null,
+            webUiEnabled: true,
             version: "0.1.0",
             api: 1,
             needsUpgrade: false,
           };
+        case "get_local_server_config":
+        case "save_local_server_config":
+          return {
+            bindMode: "lan",
+            port: 4939,
+            spaceName: "default",
+            autoStart: true,
+            allowWebUi: true,
+            gatewayUrl: null,
+            gatewayClientTicket: null,
+            hasGatewaySecret: false,
+            hasBundledBinary: true,
+          };
+        case "get_local_server_lan_urls":
+          return ["http://192.168.1.42:4939"];
         case "read_local_server_logs":
           return ["started"];
         default:
@@ -86,9 +112,20 @@ describe("tauriBridge desktop shell commands", () => {
     await setWindowTheme("dark");
     await setCloseBehavior(false);
     await quitApp();
-    expect(await getLocalServerStatus()).toMatchObject({ profileId: "local" });
+    expect(await getLocalServerStatus()).toMatchObject({ profileId: "local", bindMode: "lan" });
+    expect(await getLocalServerConfig()).toMatchObject({ bindMode: "lan", port: 4939 });
+    expect(
+      await saveLocalServerConfig({
+        bindMode: "lan",
+        port: 4939,
+        spaceName: "default",
+        autoStart: true,
+        allowWebUi: true,
+      })
+    ).toMatchObject({ bindMode: "lan" });
+    expect(await getLocalServerLanUrls(4939)).toEqual(["http://192.168.1.42:4939"]);
     await stopLocalServer();
-    expect(await restartLocalServer()).toMatchObject({ serverUrl: "http://127.0.0.1:38877" });
+    expect(await restartLocalServer()).toMatchObject({ serverUrl: "http://127.0.0.1:4939" });
     expect(await readLocalServerLogs(50)).toEqual(["started"]);
     await openLocalDataDir();
     expect(await sendNativeDesktopNotification("T", "B", "#/chat/s1?approval=a1")).toBe(true);
@@ -105,6 +142,20 @@ describe("tauriBridge desktop shell commands", () => {
       ["set_close_behavior", { hideToTray: false }],
       ["quit_app"],
       ["local_server_status"],
+      ["get_local_server_config"],
+      [
+        "save_local_server_config",
+        {
+          input: {
+            bindMode: "lan",
+            port: 4939,
+            spaceName: "default",
+            autoStart: true,
+            allowWebUi: true,
+          },
+        },
+      ],
+      ["get_local_server_lan_urls", { port: 4939 }],
       ["stop_local_server"],
       ["restart_local_server"],
       ["read_local_server_logs", { limit: 50 }],
