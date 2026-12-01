@@ -6,7 +6,7 @@ import {
   Target,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { OpenMirasimClient } from "../protocol/client";
 import {
   roleCan,
@@ -99,7 +99,10 @@ export function AutomationConsole({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
+  const loadReqRef = useRef(0);
+
   const loadAll = useCallback(async () => {
+    const req = ++loadReqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -108,6 +111,7 @@ export function AutomationConsole({
           client.listGoals(activeSessionId),
           client.listDispatches(activeSessionId, 50),
         ]);
+        if (req !== loadReqRef.current) return;
         setGoals(goalList);
         setDispatches(dispList);
       } else {
@@ -115,9 +119,13 @@ export function AutomationConsole({
         setDispatches([]);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载编排数据失败");
+      if (req === loadReqRef.current) {
+        setError(err instanceof Error ? err.message : "加载编排数据失败");
+      }
     } finally {
-      setLoading(false);
+      if (req === loadReqRef.current) {
+        setLoading(false);
+      }
     }
   }, [client, activeSessionId]);
 

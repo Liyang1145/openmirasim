@@ -723,6 +723,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
     let expectedHeadSeq = 0;
     let caughtUp = false;
     let didResetCursor = false;
+    let resyncPending = false;
 
     const clearPong = () => {
       if (pongTimer !== null) {
@@ -767,6 +768,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
       if (closed || fatalError) return;
       caughtUp = false;
       didResetCursor = false;
+      resyncPending = false;
       handlers.onStateChange(
         attempt === 0 ? "connecting" : "reconnecting",
         null
@@ -828,6 +830,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
           case "subscribed": {
             if (msg.session_id !== sessionId) return;
             attempt = 0;
+            resyncPending = false;
             expectedHeadSeq = msg.head_seq;
             handlers.onHeadSeq?.(msg.head_seq);
             if (getLastSeq() >= msg.head_seq) {
@@ -850,6 +853,8 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
           }
           case "resync": {
             if (msg.session_id !== sessionId) return;
+            if (resyncPending) break;
+            resyncPending = true;
             caughtUp = false;
             handlers.onResync?.();
             handlers.onStateChange("catching_up", null);
@@ -864,6 +869,7 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
             if (msg.error.code === "invalid_input" && !didResetCursor && getLastSeq() > 0) {
               // Recover cleanly when client `last_seq` exceeds server `head_seq` (e.g., DB reset).
               didResetCursor = true;
+              resyncPending = true;
               caughtUp = false;
               handlers.onResetCursor?.();
               handlers.onResync?.();
@@ -933,9 +939,10 @@ export class HttpOpenMirasimClient implements OpenMirasimClient {
         handlers.onStateChange("disconnected", null);
       },
       resync: () => {
-        if (closed || fatalError || !ws || ws.readyState !== WebSocket.OPEN) {
+        if (closed || fatalError || resyncPending || !ws || ws.readyState !== WebSocket.OPEN) {
           return;
         }
+        resyncPending = true;
         caughtUp = false;
         handlers.onResync?.();
         handlers.onStateChange("catching_up", null);

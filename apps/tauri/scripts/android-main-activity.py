@@ -13,8 +13,11 @@ found = list(java_root.rglob("MainActivity.kt"))
 if len(found) != 1:
     sys.exit(f"expected one generated MainActivity.kt under {java_root}, found {len(found)}")
 target = found[0]
-match = re.search(r"^package\s+([\w.]+)", target.read_text(), re.M)
+match = re.search(r"^package\s+([\w.]+)", target.read_text(encoding="utf-8"), re.M)
 if not match:
     sys.exit(f"no package line in {target}")
-target.write_text(template.read_text().replace("__PACKAGE__", match.group(1)))
+target.write_text(
+    template.read_text(encoding="utf-8").replace("__PACKAGE__", match.group(1)),
+    encoding="utf-8",
+)
 print(f"wrote {target} (package {match.group(1)})")

@@ -151,7 +151,8 @@ impl TuiState {
         self.last_seq = 0;
     }
 
-    fn push_line(&mut self, mut line: String) {
+    fn push_line(&mut self, line: String) {
+        let mut line = sanitize_terminal_text(&line);
         if line.chars().count() > MAX_LINE_CHARS {
             line = line.chars().take(MAX_LINE_CHARS).collect::<String>();
             line.push('…');
@@ -264,6 +265,50 @@ impl TuiState {
     }
 }
 
+/// Strips ANSI escape sequences and control characters before rendering untrusted
+/// server/agent text into the terminal UI.
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\t' || c == '\n' || c == '\r' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn render_block(block: &ContentBlock) -> String {
     match block {
         ContentBlock::Text { text } => text.clone(),
@@ -291,7 +336,7 @@ pub fn render_tui(frame: &mut Frame<'_>, state: &TuiState) {
     let who = state
         .principal
         .as_ref()
-        .map(|p| format!("{} ({:?})", p.display_name, p.role))
+        .map(|p| format!("{} ({:?})", sanitize_terminal_text(&p.display_name), p.role))
         .unwrap_or_else(|| "connecting...".into());
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
@@ -324,12 +369,13 @@ pub fn render_tui(frame: &mut Frame<'_>, state: &TuiState) {
             .sessions
             .iter()
             .map(|s| {
-                let title = s
-                    .config
-                    .title
-                    .as_deref()
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or(s.config.harness_id.as_str());
+                let title = sanitize_terminal_text(
+                    s.config
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or(s.config.harness_id.as_str()),
+                );
                 ListItem::new(format!("{title} [{:?}] #{}", s.status, s.head_seq))
             })
             .collect()
@@ -373,7 +419,11 @@ pub fn render_tui(frame: &mut Frame<'_>, state: &TuiState) {
         };
         let banner = Paragraph::new(format!(
             "待审批{queue_note}: {}  |  按 [a] {} ({})  按 [x] {} ({})",
-            app.title, app.allow_label, app.allow_option, app.reject_label, app.reject_option
+            sanitize_terminal_text(&app.title),
+            sanitize_terminal_text(&app.allow_label),
+            sanitize_terminal_text(&app.allow_option),
+            sanitize_terminal_text(&app.reject_label),
+            sanitize_terminal_text(&app.reject_option),
         ))
         .style(Style::default().fg(Color::Yellow))
         .block(Block::default().title(" 审批提醒 ").borders(Borders::ALL))
@@ -383,7 +433,13 @@ pub fn render_tui(frame: &mut Frame<'_>, state: &TuiState) {
 
     let title = state
         .selected_session()
-        .map(|s| format!(" 事件流 · {} ({}) ", s.config.harness_id, s.config.cwd))
+        .map(|s| {
+            format!(
+                " 事件流 · {} ({}) ",
+                sanitize_terminal_text(&s.config.harness_id),
+                sanitize_terminal_text(&s.config.cwd)
+            )
+        })
         .unwrap_or_else(|| " 事件流 ".into());
     let max_lines = right_chunks[1].height.saturating_sub(2) as usize;
     let visible = if state.transcript.len() > max_lines && max_lines > 0 {
@@ -860,11 +916,20 @@ impl Drop for TerminalGuard {
 pub async fn run(args: TuiArgs) -> Result<(), String> {
     let base_url = parse_base_url(&args.server)?;
     let token = resolve_token(&args.token, args.token_file.as_deref())?;
-    let http = Client::builder()
+    let is_loopback = base_url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    let mut http_builder = Client::builder()
         .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        http_builder = http_builder.no_proxy();
+    }
+    let http = http_builder.build().map_err(|e| e.to_string())?;
 
     let mut state = TuiState::new(base_url.as_str().trim_end_matches('/'));
     state.principal = Some(fetch_me(&http, &base_url, &token).await?);
@@ -1216,5 +1281,11 @@ mod tests {
         // Non-ASCII character with Ctrl modifier must NOT truncate to ASCII control byte (e.g., Ctrl+C).
         let non_ascii = KeyEvent::new(KeyCode::Char('\u{0143}'), KeyModifiers::CONTROL);
         assert_ne!(encode_key(non_ascii), Some(vec![0x03]));
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_and_control_chars() {
+        let raw = "ok\x1b[31mred\x1b[0m\x1b]52;c;YWJj\x07\x1b]0;title\x1b\\a\nb\x00c";
+        assert_eq!(sanitize_terminal_text(raw), "okreda bc");
     }
 }

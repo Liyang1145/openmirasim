@@ -2,7 +2,7 @@ import {
   ArrowLeft, ArrowUpRight, Bot, Cable, CalendarClock, ChartNoAxesColumnIncreasing, Check, ChevronRight, Columns3, FolderOpen, GitCompare, Hash, Inbox, Link2, ListTodo,
   LogOut, Menu, MessageCircle, Moon, Plus, RefreshCw, Shield, SlidersHorizontal, Sun, TerminalSquare, Users, X,
 } from "lucide-react";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type { OpenMirasimClient } from "../protocol/client";
 import type { TeamClient, TeamMessage, TeamOverview, TeamRoom, TeamTask } from "../protocol/teamClient";
 import { roleCan, type HarnessDescriptor, type MemberRecord, type Principal, type SessionSummary, type WorkspaceSummary } from "../protocol/types";
@@ -38,18 +38,28 @@ interface WorkspaceProps {
   client: OpenMirasimClient; api: TeamClient; principal: Principal;
   harnesses: HarnessDescriptor[]; workspaces: WorkspaceSummary[]; sessions: SessionSummary[];
   revision: number; reconnecting: boolean; theme: "dark" | "light"; spaceLabel: string;
-  initialView?: WorkspaceEntry; attentionCount: number; onAttentionChange: () => void;
+  initialView?: WorkspaceEntry; navSeq?: number; onViewChange?: (entry: WorkspaceEntry) => void;
+  attentionCount: number; onAttentionChange: () => void;
   onWorkbench: () => void; onSession: (id: string, turnId?: string, approvalId?: string) => Promise<void>; onSecurity: () => void;
   onDisconnect: () => void; onToggleTheme: () => void;
 }
 
 export function TeamWorkspace({ client, api, principal, harnesses, workspaces, sessions,
-  revision, reconnecting, theme, spaceLabel, initialView = "room", attentionCount, onAttentionChange,
+  revision, reconnecting, theme, spaceLabel, initialView = "room", navSeq = 0, onViewChange, attentionCount, onAttentionChange,
   onWorkbench, onSession, onSecurity, onDisconnect, onToggleTheme }: WorkspaceProps) {
   const [space, setSpace] = useState<TeamOverview | null>(null);
   const [members, setMembers] = useState<MemberRecord[]>([]);
   const [tasks, setTasks] = useState<TeamTask[]>([]);
   const [view, setView] = useState<View>(initialView);
+  const appliedNavSeqRef = useRef(navSeq);
+  useEffect(() => {
+    if (navSeq === appliedNavSeqRef.current) return;
+    appliedNavSeqRef.current = navSeq;
+    setView(initialView);
+    setNavOpen(false);
+    setAdding(null);
+    setError("");
+  }, [navSeq, initialView]);
   const [roomId, setRoomId] = useState("");
   const [thread, setThread] = useState<ThreadFocus | undefined>();
   const [issueSource, setIssueSource] = useState<IssueDraftSource>();
@@ -106,9 +116,11 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
   }
   function selectRoom(id: string, focus?: ThreadFocus) {
     setView("room"); setRoomId(id); setThread(focus); setNavOpen(false); setAdding(null); setError("");
+    onViewChange?.("room");
   }
   function selectView(next: View) {
     setView(next); setNavOpen(false); setAdding(null); setError("");
+    onViewChange?.(next === "attention" ? "attention" : "room");
   }
   function createIssueFrom(message: TeamMessage) {
     setIssueFocus(undefined);

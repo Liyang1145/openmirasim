@@ -12,7 +12,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { OpenMirasimClient } from "../protocol/client";
 import {
   MAX_MEMBERS_PER_SPACE,
@@ -133,6 +133,9 @@ export function TeamConsole({
     [members]
   );
 
+  const tabReqRef = useRef(0);
+  const tokenReqRef = useRef(0);
+
   const loadMembers = useCallback(async () => {
     const list = await client.listMembers();
     setMembers(list);
@@ -145,7 +148,9 @@ export function TeamConsole({
   const loadTokens = useCallback(
     async (memberId: MemberId) => {
       if (!memberId) return;
+      const req = ++tokenReqRef.current;
       const list = await client.listMemberTokens(memberId);
+      if (req !== tokenReqRef.current) return;
       setTokens(list);
     },
     [client]
@@ -168,6 +173,7 @@ export function TeamConsole({
 
   const refreshActiveTab = useCallback(async () => {
     if (!open) return;
+    const req = ++tabReqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -177,6 +183,7 @@ export function TeamConsole({
         if (members.length === 0) {
           await loadMembers();
         }
+        if (req !== tabReqRef.current) return;
         const target = selectedMemberId || principal?.member_id || "";
         if (target) {
           await loadTokens(target);
@@ -187,9 +194,13 @@ export function TeamConsole({
         setInviteRefresh(n => n + 1);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "加载团队配置失败");
+      if (req === tabReqRef.current) {
+        setError(err instanceof Error ? err.message : "加载团队配置失败");
+      }
     } finally {
-      setLoading(false);
+      if (req === tabReqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
     open,
@@ -206,13 +217,6 @@ export function TeamConsole({
     if (!open) return;
     void refreshActiveTab();
   }, [open, tab, refreshActiveTab]);
-
-  useEffect(() => {
-    if (!open || tab !== "tokens" || !selectedMemberId) return;
-    void loadTokens(selectedMemberId).catch((err) => {
-      setError(err instanceof Error ? err.message : "加载设备 Token 失败");
-    });
-  }, [open, tab, selectedMemberId, loadTokens]);
 
   if (!open) return null;
 

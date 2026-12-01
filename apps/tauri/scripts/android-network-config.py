@@ -21,10 +21,11 @@ xml_dir.mkdir(parents=True, exist_ok=True)
         <domain includeSubdomains="false">tauri.localhost</domain>
     </domain-config>
 </network-security-config>
-"""
+""",
+    encoding="utf-8",
 )
 manifest = root / "AndroidManifest.xml"
-text = manifest.read_text()
+text = manifest.read_text(encoding="utf-8")
 if "android:networkSecurityConfig" not in text:
     text, n = re.subn(
         r"<application\b",
@@ -34,5 +35,16 @@ if "android:networkSecurityConfig" not in text:
     )
     if n != 1:
         sys.exit("no <application> element in AndroidManifest.xml")
-manifest.write_text(text)
+if "android:allowBackup" in text:
+    text = re.sub(r'android:allowBackup="(?:true|false)"', 'android:allowBackup="false"', text, count=1)
+else:
+    text, n = re.subn(
+        r"<application\b",
+        '<application android:allowBackup="false"',
+        text,
+        count=1,
+    )
+    if n != 1:
+        sys.exit("no <application> element in AndroidManifest.xml")
+manifest.write_text(text, encoding="utf-8")
 print(f"network security config written under {root}")

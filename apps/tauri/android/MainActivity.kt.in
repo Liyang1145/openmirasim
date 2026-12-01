@@ -48,7 +48,7 @@ class MainActivity : TauriActivity() {
   }
 
   private fun update(webView: WebView, insets: WindowInsetsCompat) {
-    val density = resources.displayMetrics.density
+    val density = resources.displayMetrics.density.coerceAtLeast(1f)
     val bars = insets.getInsets(
       WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
     )
@@ -63,9 +63,11 @@ class MainActivity : TauriActivity() {
     }
     var corner = 0
     if (Build.VERSION.SDK_INT >= 31) {
-      insets.toWindowInsets()
-        ?.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)
-        ?.let { corner = it.radius }
+      insets.toWindowInsets()?.let { wi ->
+        val left = wi.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0
+        val right = wi.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0
+        corner = maxOf(left, right)
+      }
     }
     val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
       Configuration.UI_MODE_NIGHT_YES
@@ -77,8 +79,11 @@ class MainActivity : TauriActivity() {
     info.put("cornerBottom", if (imeVisible) 0.0 else (corner / density).toDouble())
     info.put("dark", dark)
     if (Build.VERSION.SDK_INT >= 31) {
-      val res = if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600
-      info.put("accent", String.format("#%06X", 0xFFFFFF and getColor(res)))
+      // Primary button text is always white (#ffffff), so keep `--accent` on tone 600
+      // (sufficient contrast in both light and dark themes) and expose theme-aware text accents.
+      info.put("accent", String.format("#%06X", 0xFFFFFF and getColor(android.R.color.system_accent1_600)))
+      info.put("accentTextDark", String.format("#%06X", 0xFFFFFF and getColor(android.R.color.system_accent1_200)))
+      info.put("accentTextLight", String.format("#%06X", 0xFFFFFF and getColor(android.R.color.system_accent1_700)))
     }
     deviceJson = info.toString()
     webView.post { webView.evaluateJavascript("window.dispatchEvent(new Event('om-device'))", null) }
@@ -90,5 +95,10 @@ class MainActivity : TauriActivity() {
       it.settings.textZoom = (newConfig.fontScale * 100).toInt()
       ViewCompat.requestApplyInsets(it)
     }
+  }
+
+  override fun onDestroy() {
+    webViewRef = null
+    super.onDestroy()
   }
 }

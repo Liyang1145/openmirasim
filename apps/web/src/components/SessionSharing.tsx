@@ -16,7 +16,9 @@ export function useSessionAccess(api: TeamClient | undefined, session: string | 
       if (!controller.signal.aborted) setEntry({ api, session, value });
     }).catch(err => {
       if (controller.signal.aborted) return;
-      setEntry(null);
+      // Preserve last known access for this session on transient refresh failure
+      // instead of flashing the composer into read-only mode.
+      setEntry(prev => (prev?.session === session && prev?.api === api ? prev : null));
       setError(err instanceof Error ? err.message : "读取会话权限失败");
     });
     return () => controller.abort();

@@ -17,8 +17,12 @@ export const calls = (totals: UsageTotals) => totals.measured + totals.held + to
 export const tokens = (usage: ModelTokenUsage) => usage.input + usage.output + usage.cache_read + usage.cache_write;
 
 export function chartBuckets(from: number, until: number, days: DailyUsageRow[], metric: ChartMetric) {
+  if (!Number.isFinite(from) || !Number.isFinite(until) || until <= from) {
+    return [];
+  }
   const firstDay = Math.floor(from / DAY) * DAY;
   const count = Math.ceil((until - firstDay) / DAY);
+  if (count <= 0) return [];
   const stride = Math.max(1, Math.ceil(count / 30));
   const buckets = Array.from({ length: Math.ceil(count / stride) }, (_, index) => {
     const start = firstDay + index * stride * DAY;
@@ -26,6 +30,7 @@ export function chartBuckets(from: number, until: number, days: DailyUsageRow[],
   });
   for (const day of days) {
     const index = Math.floor((day.day - firstDay) / (stride * DAY));
+    if (index < 0 || index >= buckets.length) continue;
     const value = metric === "calls" ? calls(day.totals)
       : metric === "tokens" ? tokens(day.totals.tokens) : day.totals.charged;
     buckets[index].value += value;
@@ -35,6 +40,12 @@ export function chartBuckets(from: number, until: number, days: DailyUsageRow[],
 
 export function slotLabel(position: number) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  const prefix = position > 26 ? alphabet[Math.floor((position - 1) / 26) - 1] : "";
-  return "套餐 " + prefix + alphabet[(position - 1) % 26];
+  let rem = Math.max(1, Math.floor(Number.isFinite(position) ? position : 1));
+  let label = "";
+  while (rem > 0) {
+    rem -= 1;
+    label = alphabet[rem % 26] + label;
+    rem = Math.floor(rem / 26);
+  }
+  return "套餐 " + label;
 }

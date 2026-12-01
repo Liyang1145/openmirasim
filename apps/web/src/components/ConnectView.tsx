@@ -28,7 +28,7 @@ import {
   startLocalServer,
 } from "../desktop/tauriBridge";
 import type { ServerProfile } from "../protocol/types";
-import { hasJoinInProgress, JoinSpace } from "./JoinSpace";
+import { clearJoin, hasJoinInProgress, JoinSpace, parseInviteUrl } from "./JoinSpace";
 
 interface ConnectViewProps {
   initialServerUrl: string;
@@ -75,6 +75,7 @@ export function ConnectView({
       }
       setServerUrl(info.serverUrl);
       setToken("");
+      clearJoin();
       await onConnectServer(info.serverUrl, localToken);
       setProfiles(await listServerProfiles());
     } catch (err) {
@@ -144,10 +145,17 @@ export function ConnectView({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setLocalError(null);
-    if (!serverUrl.trim() || !token.trim()) return;
+    const trimmedUrl = serverUrl.trim();
+    if (!trimmedUrl) return;
+    if (parseInviteUrl(trimmedUrl)) {
+      setJoinSeed(trimmedUrl);
+      setJoining(true);
+      return;
+    }
+    if (!token.trim()) return;
     let cleanUrl: string;
     try {
-      cleanUrl = normalizeServerUrl(serverUrl);
+      cleanUrl = normalizeServerUrl(trimmedUrl);
     } catch (err) {
       setLocalError(errorText(err, "服务器地址无效"));
       return;
@@ -174,6 +182,7 @@ export function ConnectView({
         return;
       }
     }
+    clearJoin();
     const ok = await onConnectServer(target, cleanToken);
     if (ok && desktopMode) {
       const id = await computeProfileId(cleanUrl);
@@ -244,14 +253,16 @@ export function ConnectView({
                     <Server size={11} />
                     <span>{p.name}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="profile-chip-del"
-                    aria-label={`删除配置 ${p.name}`}
-                    onClick={() => void handleDeleteProfile(p.id)}
-                  >
-                    <Trash2 size={11} />
-                  </button>
+                  {p.id !== LOCAL_PROFILE_ID && (
+                    <button
+                      type="button"
+                      className="profile-chip-del"
+                      aria-label={`删除配置 ${p.name}`}
+                      onClick={() => void handleDeleteProfile(p.id)}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -278,9 +289,12 @@ export function ConnectView({
               onChange={(e) => {
                 const value = e.target.value;
                 setServerUrl(value);
-                // A connection code with an invite inside: go straight to joining.
+                // A connection code or URL carrying an invite goes straight to joining.
                 try {
-                  if (isConnectCode(value) && splitConnectCode(value).invite) {
+                  if (
+                    (isConnectCode(value) && splitConnectCode(value).invite) ||
+                    parseInviteUrl(value)
+                  ) {
                     setJoinSeed(value.trim());
                     setJoining(true);
                   }
@@ -354,7 +368,10 @@ export function ConnectView({
               type="button"
               className="btn"
               disabled={connecting}
-              onClick={() => void onEnterDemo()}
+              onClick={() => {
+                clearJoin();
+                void onEnterDemo();
+              }}
             >
               <Play size={14} />
               <span>进入本地 Mock 演示模式</span>

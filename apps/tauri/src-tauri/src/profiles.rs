@@ -72,6 +72,12 @@ fn validate_server_url(raw: &str) -> Result<String, String> {
     if parsed.host_str().is_none() {
         return Err("server_url must include a host".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("server_url must not include embedded credentials".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("server_url must not include a query or fragment".into());
+    }
     Ok(trimmed.to_string())
 }
 
@@ -266,27 +272,38 @@ mod secret_store {
 
     fn path(id: &str) -> Result<PathBuf, String> {
         let dir = DIR.get().ok_or("token storage is not ready")?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("create token dir failed: {e}"))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("create token dir failed: {e}"))?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         Ok(dir.join(id))
     }
 
     pub fn save(id: &str, token: &str) -> Result<(), String> {
         use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
         let p = path(id)?;
-        let tmp = p.with_extension("tmp");
+        let seq = super::TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = p.with_file_name(format!(".{id}.{}.{seq}.tmp", std::process::id()));
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.write(true).create_new(true).mode(0o600);
         let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("save token failed: {e}"))?;
-        f.write_all(token.as_bytes())
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("save token failed: {e}"))?;
-        std::fs::rename(&tmp, &p).map_err(|e| format!("save token failed: {e}"))
+        if let Err(e) = f.write_all(token.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save token failed: {e}"));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("save token failed: {e}"));
+        }
+        Ok(())
     }
 
     pub fn load(id: &str) -> Result<Option<String>, String> {
@@ -360,7 +377,14 @@ mod tests {
         let list = remove_profile(&path, " prod_2 ").unwrap();
         assert!(list.is_empty());
 
-        for bad_url in ["javascript:alert(1)", "file:///etc/passwd", "not-a-url"] {
+        for bad_url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "not-a-url",
+            "https://user:pass@om.internal:4939",
+            "https://om.internal:4939?token=1",
+            "https://om.internal:4939#join=omi_abc",
+        ] {
             assert!(
                 upsert_profile(
                     &path,
