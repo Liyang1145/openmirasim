@@ -1,7 +1,7 @@
 import { ArrowRight, Check, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  computeProfileId, errorText, isConnectCode, isTauriDesktop, normalizeServerUrl, openGateway, saveProfileTokenToKeychain,
+  computeProfileId, errorText, isConnectCode, isTauriDesktop, isTauriMobile, normalizeServerUrl, openGateway, saveProfileTokenToKeychain,
   saveServerProfile, splitConnectCode,
 } from "../desktop/tauriBridge";
 import { HttpOpenMirasimClient } from "../protocol/httpClient";
@@ -72,10 +72,11 @@ export function clearJoin() {
 
 interface JoinSpaceProps {
   initialServerUrl: string;
+  initialInviteCode?: string;
   onConnect: (server: string, token: string) => Promise<boolean>;
 }
 
-export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
+export function JoinSpace({ initialServerUrl, initialInviteCode, onConnect }: JoinSpaceProps) {
   const [pending, setPending] = useState(() => {
     const saved = readPending();
     return saved && (!invitationCode() || saved.code === invitationCode()) ? saved : null;
@@ -97,7 +98,9 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
     }
   })();
   const [server, setServer] = useState(pending?.server || seed?.base || initialServerUrl);
-  const [code, setCode] = useState(() => invitationCode() || pending?.code || seed?.invite || "");
+  const [code, setCode] = useState(
+    () => invitationCode() || pending?.code || seed?.invite || initialInviteCode || ""
+  );
   const [name, setName] = useState(pending?.name || "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -154,7 +157,11 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
         const id = await computeProfileId(url);
         const saved = await saveProfileTokenToKeychain(id, token);
         if (!saved) {
-          setError("保存访问令牌到系统安全存储失败，请重试");
+          setError(
+            isTauriMobile()
+              ? "保存访问令牌到本机应用私密加密存储失败，请重试"
+              : "保存访问令牌到系统安全存储失败，请重试"
+          );
           return;
         }
         await saveServerProfile({
@@ -176,7 +183,28 @@ export function JoinSpace({ initialServerUrl, onConnect }: JoinSpaceProps) {
 
   return <form className="team-form join-form" onSubmit={advance}>
     <label className="field">中心服务器地址或连接码
-      <input className="input input-mono" type="text" inputMode="url" spellCheck={false} id="join-server" value={server} required disabled={busy || pending?.submitted} onChange={e => setServer(e.target.value)} />
+      <input className="input input-mono" type="text" inputMode="url" spellCheck={false} id="join-server" value={server} required disabled={busy || pending?.submitted} onChange={e => {
+        const value = e.target.value;
+        try {
+          if (isConnectCode(value)) {
+            const split = splitConnectCode(value);
+            if (split.invite) {
+              setServer(split.base);
+              setCode(split.invite);
+              return;
+            }
+          }
+          const urlInvite = parseInviteUrl(value);
+          if (urlInvite) {
+            setServer(urlInvite.server);
+            setCode(urlInvite.invite);
+            return;
+          }
+        } catch {
+          // keep raw value so user can finish typing or see submit error
+        }
+        setServer(value);
+      }} />
     </label>
     <label className="field">邀请码
       <input className="input input-mono" id="join-code" autoComplete="off" type="password" value={code}

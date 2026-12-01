@@ -97,11 +97,44 @@ function ToolCallCard({ tool }: { tool: ProjectedToolCall }) {
         ? "err"
         : "warn";
 
+  const stripeClass =
+    tool.status === "completed"
+      ? "accent"
+      : tool.status === "failed"
+        ? "danger"
+        : "amber";
+
   return (
-    <div className="tool-card" data-tool-call-id={tool.tool_call_id}>
+    <div className="tool-card om-embed-card" data-tool-call-id={tool.tool_call_id}>
+      {expanded && (
+        <>
+          <div className="tool-card-body om-embed-canvas om-embed-canvas-dark">
+            {tool.locations.length > 0 && (
+              <div>
+                <div className="tool-section-label">Locations</div>
+                <pre className="tool-pre">{tool.locations.join("\n")}</pre>
+              </div>
+            )}
+            {tool.rawInput && (
+              <div>
+                <div className="tool-section-label">Input</div>
+                <pre className="tool-pre">{tool.rawInput}</pre>
+              </div>
+            )}
+            {tool.outputText && (
+              <div>
+                <div className="tool-section-label">Output</div>
+                <pre className="tool-pre">{tool.outputText}</pre>
+              </div>
+            )}
+          </div>
+          <div className={`om-embed-stripe ${stripeClass}`} aria-hidden="true" />
+        </>
+      )}
+
       <button
         type="button"
-        className="tool-card-header"
+        className="tool-card-header om-embed-meta"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
       >
@@ -120,29 +153,6 @@ function ToolCallCard({ tool }: { tool: ProjectedToolCall }) {
           <span>{tool.status}</span>
         </span>
       </button>
-
-      {expanded && (
-        <div className="tool-card-body">
-          {tool.locations.length > 0 && (
-            <div>
-              <div className="tool-section-label">Locations</div>
-              <pre className="tool-pre">{tool.locations.join("\n")}</pre>
-            </div>
-          )}
-          {tool.rawInput && (
-            <div>
-              <div className="tool-section-label">Input</div>
-              <pre className="tool-pre">{tool.rawInput}</pre>
-            </div>
-          )}
-          {tool.outputText && (
-            <div>
-              <div className="tool-section-label">Output</div>
-              <pre className="tool-pre">{tool.outputText}</pre>
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }
@@ -200,73 +210,81 @@ const ApprovalCard = memo(function ApprovalCard({
       (selectedOpt.kind === "reject_once" ||
         selectedOpt.kind === "reject_always"));
 
+  const stripeClass = resolved ? (rejected ? "danger" : "accent") : "amber";
+
   return (
     <div
       ref={cardRef}
-      className={`approval-card ${resolved ? (rejected ? "rejected" : "resolved") : ""}`}
+      className={`approval-card om-embed-card ${resolved ? (rejected ? "rejected" : "resolved") : ""}`}
       style={highlighted ? { outline: "2px solid var(--accent)" } : undefined}
       data-approval-id={approval.id}
     >
-      <div className="approval-head">
-        <span className="approval-title">
-          <ShieldAlert size={15} />
-          <span>工具执行审批</span>
-          {approval.tool_kind && <span className="chip">{approval.tool_kind}</span>}
-        </span>
-        <span
-          className={`chip ${
-            resolved ? (rejected ? "err" : "ok") : "warn"
-          }`}
-        >
-          {resolved ? (rejected ? "已拒绝" : "已放行") : "待审批"}
-        </span>
+      <div className="om-embed-canvas">
+        <div className="approval-head">
+          <span className="approval-title">
+            <ShieldAlert size={15} />
+            <span>工具执行审批</span>
+            {approval.tool_kind && <span className="chip">{approval.tool_kind}</span>}
+          </span>
+          <span
+            className={`chip ${
+              resolved ? (rejected ? "err" : "ok") : "warn"
+            }`}
+          >
+            {resolved ? (rejected ? "已拒绝" : "已放行") : "待审批"}
+          </span>
+        </div>
+
+        <p className="approval-summary">{approval.title}</p>
+
+        {approval.locations && approval.locations.length > 0 && (
+          <pre className="tool-pre" style={{ marginBottom: 4 }}>
+            {approval.locations.join("\n")}
+          </pre>
+        )}
       </div>
 
-      <p className="approval-summary">{approval.title}</p>
+      <div className={`om-embed-stripe ${stripeClass}`} aria-hidden="true" />
 
-      {approval.locations && approval.locations.length > 0 && (
-        <pre className="tool-pre" style={{ marginBottom: 8 }}>
-          {approval.locations.join("\n")}
-        </pre>
-      )}
-
-      {resolved ? (
-        <div className="approval-resolved-note">
-          决策：{selectedOpt ? selectedOpt.name : approval.decision?.outcome ?? approval.status}
-          {approval.auto_rule ? ` · 策略规则：${approval.auto_rule}` : ""}
-          {approval.resolved_by ? ` · 处理人：${approval.resolved_by}` : ""}
-          {approval.resolved_at ? ` · ${formatTime(approval.resolved_at)}` : ""}
-        </div>
-      ) : !canResolve ? (
-        <div className="approval-resolved-note">
-          只读观察者模式（Viewer）：等待有权限的成员确认审批。
-        </div>
-      ) : (
-        <div className="approval-actions">
-          {approval.options.map((opt) => {
-            const isAllow =
-              opt.kind === "allow_once" || opt.kind === "allow_always";
-            return (
-              <button
-                key={opt.option_id}
-                type="button"
-                className={`btn btn-sm ${
-                  opt.kind === "allow_once"
-                    ? "btn-primary"
-                    : isAllow
-                      ? ""
-                      : "btn-danger"
-                }`}
-                disabled={submitting}
-                data-approval-kind={opt.kind}
-                onClick={() => void handleSelectOption(opt.option_id)}
-              >
-                {opt.name}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div className="om-embed-meta">
+        {resolved ? (
+          <div className="approval-resolved-note">
+            决策：{selectedOpt ? selectedOpt.name : approval.decision?.outcome ?? approval.status}
+            {approval.auto_rule ? ` · 策略规则：${approval.auto_rule}` : ""}
+            {approval.resolved_by ? ` · 处理人：${approval.resolved_by}` : ""}
+            {approval.resolved_at ? ` · ${formatTime(approval.resolved_at)}` : ""}
+          </div>
+        ) : !canResolve ? (
+          <div className="approval-resolved-note">
+            只读观察者模式（Viewer）：等待有权限的成员确认审批。
+          </div>
+        ) : (
+          <div className="approval-actions">
+            {approval.options.map((opt) => {
+              const isAllow =
+                opt.kind === "allow_once" || opt.kind === "allow_always";
+              return (
+                <button
+                  key={opt.option_id}
+                  type="button"
+                  className={`btn btn-sm ${
+                    opt.kind === "allow_once"
+                      ? "btn-primary"
+                      : isAllow
+                        ? ""
+                        : "btn-danger"
+                  }`}
+                  disabled={submitting}
+                  data-approval-kind={opt.kind}
+                  onClick={() => void handleSelectOption(opt.option_id)}
+                >
+                  {opt.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </div>
   );
 });
@@ -383,17 +401,47 @@ export function SessionStream({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
   const lastFocused = useRef<Element | null>(null);
+  const prevFingerprintRef = useRef("");
+  const [showScrollFab, setShowScrollFab] = useState(false);
+  const [hasUnread, setHasUnread] = useState(false);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     pinnedToBottomRef.current = distance < 72;
+    const away = distance > 96;
+    setShowScrollFab(away);
+    if (!away) {
+      setHasUnread(false);
+    }
+  };
+
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pinnedToBottomRef.current = true;
+    setShowScrollFab(false);
+    setHasUnread(false);
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
   };
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const lastItem = items[items.length - 1];
+    const fingerprint = `${items.length}:${lastItem ? lastItem.id : ""}:${
+      lastItem && lastItem.kind === "assistant"
+        ? `${lastItem.text.length}:${lastItem.toolCalls.length}:${lastItem.approvals.length}`
+        : ""
+    }`;
+    const changed = fingerprint !== prevFingerprintRef.current;
+    prevFingerprintRef.current = fingerprint;
+
     if (highlightedTurnId) {
       const target = el.querySelector(`[data-session-turn-id="${CSS.escape(highlightedTurnId)}"]`);
       if (target && target !== lastFocused.current) {
@@ -404,8 +452,19 @@ export function SessionStream({
     } else {
       lastFocused.current = null;
     }
-    if (!pinnedToBottomRef.current) return;
+    if (!pinnedToBottomRef.current) {
+      if (changed && items.length > 0) {
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distance > 96) {
+          setShowScrollFab(true);
+          setHasUnread(true);
+        }
+      }
+      return;
+    }
     el.scrollTop = el.scrollHeight;
+    setShowScrollFab(false);
+    setHasUnread(false);
   }, [items, highlightedTurnId]);
 
   if (items.length === 0) {
@@ -421,108 +480,122 @@ export function SessionStream({
   }
 
   return (
-    <div
-      className="stream-scroll"
-      ref={scrollRef}
-      onScroll={handleScroll}
-      id={idPrefix + "session-stream"}
-    >
-      <div className="stream-inner">
-        {items.map((item) => {
-          if (item.kind === "user") {
-            return (
-              <article key={item.id} className="turn-user" data-turn-kind="user">
-                <div className="turn-user-meta">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    {item.steered && <Compass size={12} />}
-                    <span>{item.author}</span>
-                    {item.steered && <span className="chip warn">Steer</span>}
-                  </span>
-                  <span>
-                    seq #{item.seq} · {formatTime(item.ts)}
-                  </span>
-                </div>
-                <p className="turn-user-text">{item.text}</p>
-              </article>
-            );
-          }
-
-          if (item.kind === "goal") {
-            const g = item.goal;
-            const statusClass =
-              g.status === "achieved"
-                ? "ok"
-                : g.status === "active"
-                  ? "warn"
-                  : "err";
-            return (
-              <div key={item.id} className="plan-card" data-goal-id={g.id}>
-                <div className="plan-head">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Target size={13} />
-                    <span>目标驱动循环</span>
-                  </span>
-                  <span className={`chip ${statusClass}`}>
-                    {g.status} · {g.turns_used}/{g.max_turns} 轮
-                  </span>
-                </div>
-                <p style={{ margin: "6px 0 0", fontSize: 13 }}>
-                  {g.objective}
-                  {g.ended_reason ? `（${g.ended_reason}）` : ""}
-                </p>
-              </div>
-            );
-          }
-
-          if (item.kind === "dispatch") {
-            const d = item.dispatch;
-            const isSent = item.direction === "sent";
-            return (
-              <div key={item.id} className="plan-card" data-dispatch-id={d.id}>
-                <div className="plan-head">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    {isSent ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
-                    <span>
-                      {isSent
-                        ? `会话派发 -> ${d.to_session}`
-                        : `收到会话派发 <- ${d.from_session}`}
+    <>
+      <div
+        className="stream-scroll"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        id={idPrefix + "session-stream"}
+      >
+        <div className="stream-inner">
+          {items.map((item) => {
+            if (item.kind === "user") {
+              return (
+                <article key={item.id} className="turn-user" data-turn-kind="user">
+                  <div className="turn-user-meta">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {item.steered && <Compass size={12} />}
+                      <span>{item.author}</span>
+                      {item.steered && <span className="chip warn">Steer</span>}
                     </span>
-                  </span>
-                  <span className="chip">
-                    depth {d.depth} · {d.submit.outcome}
-                  </span>
+                    <span>
+                      seq #{item.seq} · {formatTime(item.ts)}
+                    </span>
+                  </div>
+                  <p className="turn-user-text">{item.text}</p>
+                </article>
+              );
+            }
+
+            if (item.kind === "goal") {
+              const g = item.goal;
+              const statusClass =
+                g.status === "achieved"
+                  ? "ok"
+                  : g.status === "active"
+                    ? "warn"
+                    : "err";
+              return (
+                <div key={item.id} className="plan-card" data-goal-id={g.id}>
+                  <div className="plan-head">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Target size={13} />
+                      <span>目标驱动循环</span>
+                    </span>
+                    <span className={`chip ${statusClass}`}>
+                      {g.status} · {g.turns_used}/{g.max_turns} 轮
+                    </span>
+                  </div>
+                  <p style={{ margin: "6px 0 0", fontSize: 13 }}>
+                    {g.objective}
+                    {g.ended_reason ? `（${g.ended_reason}）` : ""}
+                  </p>
                 </div>
-                <p style={{ margin: "6px 0 0", fontSize: 12.5, opacity: 0.85 }}>
-                  执行身份：{d.member_id}
-                  {d.created_session ? " · 自动新建目标会话" : ""}
-                </p>
-              </div>
-            );
-          }
+              );
+            }
 
-          if (item.kind === "error") {
+            if (item.kind === "dispatch") {
+              const d = item.dispatch;
+              const isSent = item.direction === "sent";
+              return (
+                <div key={item.id} className="plan-card" data-dispatch-id={d.id}>
+                  <div className="plan-head">
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {isSent ? <ArrowUpRight size={13} /> : <ArrowDownLeft size={13} />}
+                      <span>
+                        {isSent
+                          ? `会话派发 -> ${d.to_session}`
+                          : `收到会话派发 <- ${d.from_session}`}
+                      </span>
+                    </span>
+                    <span className="chip">
+                      depth {d.depth} · {d.submit.outcome}
+                    </span>
+                  </div>
+                  <p style={{ margin: "6px 0 0", fontSize: 12.5, opacity: 0.85 }}>
+                    执行身份：{d.member_id}
+                    {d.created_session ? " · 自动新建目标会话" : ""}
+                  </p>
+                </div>
+              );
+            }
+
+            if (item.kind === "error") {
+              return (
+                <div key={item.id} className="error-banner" role="alert">
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div>{item.message}</div>
+                </div>
+              );
+            }
+
             return (
-              <div key={item.id} className="error-banner" role="alert">
-                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
-                <div>{item.message}</div>
-              </div>
+              <AssistantTurn
+                key={item.id}
+                harnessId={harnessId}
+                item={item}
+                canResolveApproval={canResolveApproval}
+                highlightedApprovalId={highlightedApprovalId}
+                highlighted={highlightedTurnId === item.turn_id}
+                onBranch={onBranch}
+                onResolveApproval={onResolveApproval}
+              />
             );
-          }
-
-          return (
-            <AssistantTurn
-              key={item.id}
-              harnessId={harnessId}
-              item={item}
-              canResolveApproval={canResolveApproval}
-              highlightedApprovalId={highlightedApprovalId}
-              highlighted={highlightedTurnId === item.turn_id}
-              onBranch={onBranch}
-              onResolveApproval={onResolveApproval}
-            />
-          );
-        })}
+          })}
+        </div>
       </div>
-    </div>
+
+      {!idPrefix && showScrollFab && (
+        <button
+          type="button"
+          className={`scroll-bottom-fab ${hasUnread ? "has-unread" : ""}`}
+          onClick={scrollToBottom}
+          aria-label={hasUnread ? "有新消息，滚动到底部" : "滚动到底部"}
+          title="回到底部"
+        >
+          <ChevronDown size={18} />
+        </button>
+      )}
+    </>
   );
 }

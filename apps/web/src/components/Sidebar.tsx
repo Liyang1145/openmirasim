@@ -28,6 +28,7 @@ interface SidebarProps {
   selectedSessionId: string | null;
   theme: "dark" | "light";
   mobileOpen: boolean;
+  collapsed?: boolean;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
   onOpenTeamConsole: () => void;
@@ -36,6 +37,7 @@ interface SidebarProps {
   attentionCount?: number;
   onOpenAutomationConsole: () => void;
   onOpenHubConsole: () => void;
+  onOpenCommandPalette?: () => void;
   onToggleTheme: () => void;
   onDisconnect: () => void;
   onCloseMobile: () => void;
@@ -74,6 +76,7 @@ export function Sidebar({
   selectedSessionId,
   theme,
   mobileOpen,
+  collapsed = false,
   onSelectSession,
   onNewSession,
   onOpenTeamConsole,
@@ -82,6 +85,7 @@ export function Sidebar({
   attentionCount = 0,
   onOpenAutomationConsole,
   onOpenHubConsole,
+  onOpenCommandPalette,
   onToggleTheme,
   onDisconnect,
   onCloseMobile,
@@ -107,7 +111,11 @@ export function Sidebar({
         onClick={onCloseMobile}
         aria-hidden="true"
       />
-      <aside className={`sidebar ${mobileOpen ? "open" : ""}`} aria-label="会话列表">
+      <aside
+        className={`sidebar ${mobileOpen ? "open" : ""} ${collapsed ? "collapsed" : ""}`}
+        aria-label="会话列表"
+        style={collapsed && !mobileOpen ? { display: "none" } : undefined}
+      >
         <div className="sidebar-header">
           <div className="space-meta">
             <h1 className="space-name" title={serverInfo.spaceLabel}>
@@ -118,6 +126,17 @@ export function Sidebar({
             </div>
           </div>
           <div style={{ display: "flex", gap: 2 }}>
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onOpenCommandPalette}
+                aria-label="打开命令面板"
+                title="命令面板 (Ctrl+K)"
+              >
+                <Search size={14} />
+              </button>
+            )}
             <button
               type="button"
               id="workbench-theme-toggle"

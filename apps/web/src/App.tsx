@@ -12,7 +12,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AutomationConsole } from "./components/AutomationConsole";
 import { useAttentionBadge } from "./components/AttentionInbox";
 import { Composer } from "./components/Composer";
@@ -20,7 +20,13 @@ import { ConnectView } from "./components/ConnectView";
 import { EventInspector } from "./components/EventInspector";
 import { HubConsole } from "./components/HubConsole";
 import { MobileNav, type MobileTab } from "./components/MobileNav";
-import { applyDeviceInfo, readDeviceInfo, useDeviceTheme } from "./desktop/device";
+import {
+  applyDeviceInfo,
+  readDeviceInfo,
+  syncSystemBars,
+  useAndroidBackStack,
+  useDeviceTheme,
+} from "./desktop/device";
 import { NewSessionModal } from "./components/NewSessionModal";
 import { SessionStream } from "./components/SessionStream";
 import { SessionBranches, type BranchTarget } from "./components/SessionBranches";
@@ -36,10 +42,26 @@ import { TeamWorkspace, type WorkspaceEntry } from "./components/TeamWorkspace";
 import { TerminalView } from "./components/TerminalView";
 import { WorktreeDrawer } from "./components/WorktreeDrawer";
 import {
+  computeProfileId,
+  getDesktopCapabilities,
+  isConnectCode,
   isTauriDesktop,
+  isTauriMobile,
+  listServerProfiles,
+  loadProfileTokenFromKeychain,
+  LOCAL_PROFILE_ID,
+  openGateway,
   sendNativeDesktopNotification,
+  setWindowTheme,
+  startLocalServer,
   updateTrayBadge,
+  type DesktopCapabilities,
 } from "./desktop/tauriBridge";
+import { parseRoute, scrubLegacyQueryParams, serializeRoute } from "./router/routes";
+import { CommandPalette } from "./shell/CommandPalette";
+import { DesktopTitlebar } from "./shell/DesktopTitlebar";
+import { TopPillNav } from "./shell/TopPillNav";
+import { useKeybindings } from "./shell/useKeybindings";
 import type { OpenMirasimClient } from "./protocol/client";
 import { HttpOpenMirasimClient } from "./protocol/httpClient";
 import { MockOpenMirasimClient } from "./protocol/mockClient";
@@ -56,6 +78,7 @@ import {
   type QueuedPromptId,
   type RemoteScreenInfo,
   type ServerInfo,
+  type ServerProfile,
   type SessionEvent,
   type SessionSummary,
   type SubmitMode,
@@ -164,11 +187,16 @@ export function App() {
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
   const [highlightedTurn, setHighlightedTurn] = useState<{ sessionId: string; turnId: string } | null>(null);
   const [branchTarget, setBranchTarget] = useState<BranchTarget | null>(null);
+  const [desktopCaps, setDesktopCaps] = useState<DesktopCapabilities | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const liveConnectedRef = useRef(false);
   const bootstrapGenRef = useRef(0);
   const remoteScreenGenRef = useRef(0);
   const canPromptRef = useRef(false);
+  const teamDrawerToggleRef = useRef<(() => void) | null>(null);
+  const teamBackHandlerRef = useRef<(() => boolean) | null>(null);
   const { revision: teamRevision, reconnecting: teamReconnecting } = useTeamUpdates(client?.team);
   const { actionable: attentionCount, refresh: refreshAttention } = useAttentionBadge(client?.team, teamRevision);
   const { access, accessError, reloadAccess } = useSessionAccess(client?.team, selectedSessionId, teamRevision);
@@ -216,22 +244,42 @@ export function App() {
     else if (turnId) setHighlightedTurn({ sessionId: id, turnId });
   }, [client, openSingleSession]);
 
-  function enterWorkspace(entry: WorkspaceEntry) {
+  const enterWorkspace = useCallback((entry: WorkspaceEntry) => {
     setWorkspaceEntry(entry);
     setWorkspaceNavSeq((n) => n + 1);
     setWorktreeOpen(false);
     setInspectorOpen(false);
     setBranchTarget(null);
     if (entry === "attention") refreshAttention();
-  }
+  }, [refreshAttention]);
 
   useEffect(() => {
     void registerServiceWorker();
   }, []);
 
   useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let active = true;
+    void getDesktopCapabilities().then((caps) => {
+      if (!active || !caps) return;
+      setDesktopCaps(caps);
+      if (caps.platform) {
+        document.documentElement.dataset.platform = caps.platform;
+      }
+      if (caps.backdrop) {
+        document.documentElement.dataset.winBackdrop = caps.backdrop;
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
     applyDeviceInfo(readDeviceInfo(), document.documentElement, theme);
+    syncSystemBars(theme);
+    void setWindowTheme(theme);
   }, [theme]);
 
   useEffect(() => {
@@ -263,7 +311,11 @@ export function App() {
           nextClient.listWorkspaces().catch(() => []),
         ]);
         if (gen !== bootstrapGenRef.current) return false;
-        const linkedId = new URLSearchParams(window.location.search).get("session");
+        const parsedLoc = parseRoute(window.location);
+        const routeSessionId =
+          parsedLoc.route?.pillar === "chat" ? parsedLoc.route.sessionId : undefined;
+        const linkedId =
+          routeSessionId ?? new URLSearchParams(window.location.search).get("session");
         let rememberedId: string | null = null;
         try {
           if (me) {
@@ -294,8 +346,23 @@ export function App() {
         const savedSplit = me ? readSplitLayout(sessionPreferenceKey("split", nextClient.serverUrl, me)) : null;
         const restored = me && savedSplit?.open && !hasSessionLink && !hasJoinInProgress()
           ? visibleSplitSessions(savedSplit.sessions, sessionList, me.space_id) : [];
-        setStageView(restored.length ? "split" : "chat");
-        setWorkspaceEntry(nextClient.team && me && !hasSessionLink && hasJoinInProgress() ? "room" : null);
+        const routeView =
+          parsedLoc.route?.pillar === "chat" && parsedLoc.route.view
+            ? parsedLoc.route.view
+            : null;
+        setStageView(routeView ?? (restored.length ? "split" : "chat"));
+        const initialWorkspace: WorkspaceEntry | null =
+          nextClient.team && me && !hasSessionLink
+            ? parsedLoc.route?.pillar === "home"
+              ? "attention"
+              : parsedLoc.route?.pillar === "projects" || hasJoinInProgress()
+                ? "room"
+                : null
+            : null;
+        setWorkspaceEntry(initialWorkspace);
+        if (parsedLoc.route?.pillar === "chat" && parsedLoc.route.approvalId) {
+          setHighlightedApprovalId(parsedLoc.route.approvalId);
+        }
         setHarnesses(harnessList);
         setWorkspaces(workspaceList);
         setSessions(sessionList);
@@ -318,18 +385,57 @@ export function App() {
     []
   );
 
-  // Auto-restore saved connection on browser reload
+  // Auto-restore saved connection on browser reload or desktop keychain cold start
   useEffect(() => {
     if (hasJoinInProgress()) return;
     const saved = readSavedAuth();
     if (!saved) return;
     if (saved.mode === "mock") {
       void bootstrapClient(new MockOpenMirasimClient(), saved);
-    } else if (saved.serverUrl && saved.token && !isTauriDesktop()) {
+      return;
+    }
+    if (saved.serverUrl && saved.token && !isTauriDesktop()) {
       void bootstrapClient(
         new HttpOpenMirasimClient(saved.serverUrl, saved.token),
         saved
       );
+      return;
+    }
+    if (saved.serverUrl && isTauriDesktop()) {
+      let active = true;
+      void (async () => {
+        try {
+          const profiles = await listServerProfiles();
+          const matched = profiles.find((p) => p.serverUrl === saved.serverUrl);
+          if (matched?.id === LOCAL_PROFILE_ID && !isTauriMobile()) {
+            const { info, token } = await startLocalServer();
+            if (!active || info.needsUpgrade) return;
+            await bootstrapClient(new HttpOpenMirasimClient(info.serverUrl, token), {
+              mode: "http",
+              serverUrl: info.serverUrl,
+              token,
+            });
+            return;
+          }
+          const profileId = matched?.id ?? (await computeProfileId(saved.serverUrl));
+          const secret = await loadProfileTokenFromKeychain(profileId);
+          if (!active || !secret) return;
+          const targetUrl = isConnectCode(saved.serverUrl)
+            ? await openGateway(saved.serverUrl)
+            : saved.serverUrl;
+          if (!active) return;
+          await bootstrapClient(new HttpOpenMirasimClient(targetUrl, secret), {
+            mode: "http",
+            serverUrl: saved.serverUrl,
+            token: secret,
+          });
+        } catch {
+          // Fall back cleanly to ConnectView when keychain or server is unavailable.
+        }
+      })();
+      return () => {
+        active = false;
+      };
     }
   }, [bootstrapClient]);
 
@@ -372,6 +478,7 @@ export function App() {
     setWorkspaceEntry(null);
     setAutomationConsoleOpen(false);
     setHubConsoleOpen(false);
+    setCommandPaletteOpen(false);
     setNewModalOpen(false);
     setStageView("chat");
     setHighlightedApprovalId(null);
@@ -449,35 +556,63 @@ export function App() {
     });
 
     try {
-      const params = new URLSearchParams(window.location.search);
-      const focusApproval = params.get("focusApproval") ?? params.get("approve");
-      if (focusApproval) {
-        setHighlightedApprovalId(focusApproval);
+      const parsed = parseRoute(window.location);
+      if (parsed.route?.pillar === "chat" && parsed.route.approvalId) {
+        setHighlightedApprovalId(parsed.route.approvalId);
         setStageView("chat");
       }
-      if (
-        params.has("approve") ||
-        params.has("option") ||
-        params.has("focusApproval") ||
-        params.has("session")
-      ) {
-        params.delete("approve");
-        params.delete("option");
-        params.delete("focusApproval");
-        params.delete("session");
-        const nextQs = params.toString();
+      if (parsed.hadLegacyParams) {
+        const nextSearch = scrubLegacyQueryParams(window.location.search);
         window.history.replaceState(
           null,
           "",
-          nextQs ? `/?${nextQs}` : window.location.pathname
+          `${window.location.pathname}${nextSearch}${window.location.hash}`
         );
       }
     } catch {
       // ignore
     }
 
-    return unsubscribe;
-  }, [client, canResolveApproval, openSingleSession, selectedSessionId]);
+    const onHashChange = () => {
+      const parsed = parseRoute(window.location);
+      if (parsed.joinInvite || !parsed.route) return;
+      const r = parsed.route;
+      if (r.pillar === "home") {
+        if (client.team && principal) enterWorkspace("attention");
+      } else if (r.pillar === "projects") {
+        if (client.team && principal) enterWorkspace("room");
+      } else {
+        setWorkspaceEntry(null);
+        if (r.action === "new" && canManageSession) {
+          setNewModalOpen(true);
+        }
+        if (r.sessionId) {
+          openSingleSession(r.sessionId);
+          if (r.view === "terminal") setStageView("terminal");
+        } else if (r.view === "split" && principal) {
+          setInspectorOpen(false);
+          setWorktreeOpen(false);
+          setStageView("split");
+        }
+        if (r.approvalId) {
+          setHighlightedApprovalId(r.approvalId);
+        }
+        if (r.drawer === "worktree") {
+          setWorktreeOpen(true);
+          setInspectorOpen(false);
+        } else if (r.drawer === "inspector") {
+          setInspectorOpen(true);
+          setWorktreeOpen(false);
+        }
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+
+    return () => {
+      unsubscribe();
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }, [client, principal, canManageSession, canResolveApproval, enterWorkspace, openSingleSession, selectedSessionId]);
 
   // Fetch remote-screen takeover metadata only for members permitted to control sessions.
   const refreshRemoteScreen = useCallback(
@@ -547,11 +682,21 @@ export function App() {
         record.payload.type === "approval_requested" &&
         liveConnectedRef.current
       ) {
-        void notifyPendingApproval(record.session_id, record.payload.approval);
-        void sendNativeDesktopNotification(
-          "OpenMirasim 审批请求",
-          record.payload.approval.title
-        );
+        const approvalRoute = serializeRoute({
+          pillar: "chat",
+          sessionId: record.session_id,
+          view: "chat",
+          approvalId: record.payload.approval.id,
+        });
+        if (isTauriDesktop()) {
+          void sendNativeDesktopNotification(
+            "OpenMirasim 审批请求",
+            record.payload.approval.title,
+            approvalRoute
+          );
+        } else {
+          void notifyPendingApproval(record.session_id, record.payload.approval);
+        }
       }
 
       setSessions((prev) =>
@@ -770,6 +915,203 @@ export function App() {
     void updateTrayBadge(pendingApprovalCount);
   }, [pendingApprovalCount]);
 
+  const teamTabs = Boolean(client?.team && principal);
+
+  const selectPillar = useCallback(
+    (tab: MobileTab) => {
+      if (tab === "chat") {
+        setWorkspaceEntry(null);
+      } else if (teamTabs) {
+        enterWorkspace(tab === "home" ? "attention" : "room");
+      }
+    },
+    [teamTabs, enterWorkspace]
+  );
+
+  const toggleSplitView = useCallback(() => {
+    if (!selectedSessionId || !principal) return;
+    setWorkspaceEntry(null);
+    if (stageView === "split") {
+      openSingleSession(selectedSessionId);
+    } else {
+      setInspectorOpen(false);
+      setWorktreeOpen(false);
+      setStageView("split");
+    }
+  }, [selectedSessionId, principal, stageView, openSingleSession]);
+
+  const toggleTerminalView = useCallback(() => {
+    if (!selectedSessionId) return;
+    setWorkspaceEntry(null);
+    setStageView((prev) => (prev === "terminal" ? "chat" : "terminal"));
+  }, [selectedSessionId]);
+
+  const toggleWorktreeDrawer = useCallback(() => {
+    if (!selectedSessionId) return;
+    setWorkspaceEntry(null);
+    setWorktreeOpen((v) => {
+      const next = !v;
+      if (next) setInspectorOpen(false);
+      return next;
+    });
+  }, [selectedSessionId]);
+
+  const toggleInspectorDrawer = useCallback(() => {
+    setWorkspaceEntry(null);
+    setInspectorOpen((v) => {
+      const next = !v;
+      if (next) setWorktreeOpen(false);
+      return next;
+    });
+  }, []);
+
+  const handleSwitchProfile = useCallback(
+    async (profile: ServerProfile) => {
+      if (profile.id === LOCAL_PROFILE_ID && isTauriDesktop() && !isTauriMobile()) {
+        try {
+          const { info, token } = await startLocalServer();
+          if (!info.needsUpgrade) {
+            await handleConnectServer(info.serverUrl, token);
+            return;
+          }
+        } catch {
+          // fall through to ConnectView
+        }
+      } else if (isTauriDesktop()) {
+        try {
+          const secret = await loadProfileTokenFromKeychain(profile.id);
+          if (secret) {
+            const target = isConnectCode(profile.serverUrl)
+              ? await openGateway(profile.serverUrl)
+              : profile.serverUrl;
+            const ok = await bootstrapClient(new HttpOpenMirasimClient(target, secret), {
+              mode: "http",
+              serverUrl: profile.serverUrl,
+              token: secret,
+            });
+            if (ok) return;
+          }
+        } catch {
+          // fall through to ConnectView
+        }
+      }
+      handleDisconnect();
+    },
+    [bootstrapClient, handleConnectServer, handleDisconnect]
+  );
+
+  useKeybindings({
+    enabled: Boolean(client && serverInfo),
+    onCommandPalette: () => setCommandPaletteOpen((v) => !v),
+    onPillar: selectPillar,
+    onToggleSplit: toggleSplitView,
+    onToggleTerminal: toggleTerminalView,
+    onToggleSidebar: () => setSidebarCollapsed((v) => !v),
+    onToggleWorktree: toggleWorktreeDrawer,
+    onToggleInspector: toggleInspectorDrawer,
+  });
+
+  useAndroidBackStack(() => {
+    if (commandPaletteOpen) {
+      setCommandPaletteOpen(false);
+      return true;
+    }
+    if (newModalOpen) {
+      setNewModalOpen(false);
+      return true;
+    }
+    if (teamConsoleOpen) {
+      setTeamConsoleOpen(false);
+      return true;
+    }
+    if (automationConsoleOpen) {
+      setAutomationConsoleOpen(false);
+      return true;
+    }
+    if (hubConsoleOpen) {
+      setHubConsoleOpen(false);
+      return true;
+    }
+    if (branchTarget) {
+      setBranchTarget(null);
+      return true;
+    }
+    if (worktreeOpen) {
+      setWorktreeOpen(false);
+      return true;
+    }
+    if (inspectorOpen) {
+      setInspectorOpen(false);
+      return true;
+    }
+    if (mobileSidebarOpen) {
+      setMobileSidebarOpen(false);
+      return true;
+    }
+    if (workspaceEntry && teamBackHandlerRef.current?.()) {
+      return true;
+    }
+    if (stageView !== "chat") {
+      if (selectedSessionId && stageView === "split") {
+        openSingleSession(selectedSessionId);
+      } else {
+        setStageView("chat");
+      }
+      return true;
+    }
+    if (workspaceEntry !== null) {
+      setWorkspaceEntry(null);
+      return true;
+    }
+    return false;
+  });
+
+  const wrapDesktopFrame = (content: ReactNode, scrollable = false) => {
+    if (!desktopCaps?.customTitlebar) return content;
+    return (
+      <div
+        className="desktop-window-frame"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          width: "100%",
+          overflow: "hidden",
+        }}
+      >
+        <DesktopTitlebar
+          capabilities={desktopCaps}
+          connected={Boolean(client && serverInfo)}
+          spaceLabel={serverInfo?.spaceLabel}
+          serverUrl={client?.serverUrl}
+          pendingApprovals={pendingApprovalCount + attentionCount}
+          onOpenCommandPalette={
+            client && serverInfo ? () => setCommandPaletteOpen(true) : undefined
+          }
+          onOpenAttention={
+            teamTabs ? () => enterWorkspace("attention") : undefined
+          }
+          onConnectLocal={async (url, token) => {
+            await handleConnectServer(url, token);
+          }}
+          onSwitchProfile={handleSwitchProfile}
+          onDisconnect={client ? handleDisconnect : undefined}
+        />
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: "flex",
+            flexDirection: "column",
+            overflow: scrollable ? "auto" : "hidden",
+          }}
+        >
+          {content}
+        </div>
+      </div>
+    );
+  };
+
   if (!client || !serverInfo) {
     const saved = readSavedAuth();
     const defaultUrl =
@@ -782,7 +1124,7 @@ export function App() {
             ? ""
             : window.location.origin;
 
-    return (
+    return wrapDesktopFrame(
       <ConnectView
         initialServerUrl={defaultUrl}
         initialToken={
@@ -794,7 +1136,8 @@ export function App() {
         onToggleTheme={toggleTheme}
         onConnectServer={handleConnectServer}
         onEnterDemo={handleEnterDemo}
-      />
+      />,
+      true
     );
   }
 
@@ -803,22 +1146,35 @@ export function App() {
   const badge = connectionBadge(connectionState, activeSeq);
 
   const mobileTab: MobileTab = !workspaceEntry ? "chat" : workspaceEntry === "attention" ? "home" : "projects";
-  const teamTabs = Boolean(client.team && principal);
-  const selectMobileTab = (tab: MobileTab) => {
-    if (tab === "chat") setWorkspaceEntry(null);
-    else if (teamTabs) enterWorkspace(tab === "home" ? "attention" : "room");
-  };
 
-  return (
+  const desktopTopNav = (
+    <TopPillNav
+      variant="desktop"
+      active={mobileTab}
+      displayName={principal?.display_name ?? null}
+      teamTabs={teamTabs}
+      attentionCount={attentionCount}
+      onSelect={selectPillar}
+      onAvatar={() => setTeamConsoleOpen(true)}
+      onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+    />
+  );
+
+  return wrapDesktopFrame(
     <div className="workbench">
       <MobileNav
         active={mobileTab}
         displayName={principal?.display_name ?? null}
         teamTabs={teamTabs}
-        onSelect={selectMobileTab}
+        attentionCount={attentionCount}
+        menuLabel={workspaceEntry ? "打开空间导航" : "打开会话列表"}
+        onSelect={selectPillar}
         onMenu={() => {
-          setWorkspaceEntry(null);
-          setMobileSidebarOpen(true);
+          if (workspaceEntry && teamDrawerToggleRef.current) {
+            teamDrawerToggleRef.current();
+          } else {
+            setMobileSidebarOpen((v) => !v);
+          }
         }}
         onAvatar={() => setTeamConsoleOpen(true)}
       />
@@ -827,6 +1183,10 @@ export function App() {
         workspaces={workspaces} sessions={sessions} revision={teamRevision} reconnecting={teamReconnecting}
         theme={theme} spaceLabel={serverInfo.spaceLabel} initialView={workspaceEntry} navSeq={workspaceNavSeq}
         onViewChange={setWorkspaceEntry}
+        drawerToggleRef={teamDrawerToggleRef}
+        backHandlerRef={teamBackHandlerRef}
+        desktopTopNav={desktopTopNav}
+        onOpenHub={() => setHubConsoleOpen(true)}
         onWorkbench={() => setWorkspaceEntry(null)} onSession={openWorkspaceSession}
         attentionCount={attentionCount} onAttentionChange={refreshAttention}
         onSecurity={() => setTeamConsoleOpen(true)} onDisconnect={handleDisconnect} onToggleTheme={toggleTheme}
@@ -840,6 +1200,7 @@ export function App() {
         selectedSessionId={selectedSessionId}
         theme={theme}
         mobileOpen={mobileSidebarOpen}
+        collapsed={sidebarCollapsed}
         onSelectSession={stageView === "split" ? openSingleSession : setSelectedSessionId}
         onNewSession={() => setNewModalOpen(true)}
         onOpenTeamConsole={() => setTeamConsoleOpen(true)}
@@ -848,12 +1209,14 @@ export function App() {
         attentionCount={attentionCount}
         onOpenAutomationConsole={() => setAutomationConsoleOpen(true)}
         onOpenHubConsole={() => setHubConsoleOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onToggleTheme={toggleTheme}
         onDisconnect={handleDisconnect}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
       <main className="stage">
+        {desktopTopNav}
         {stageView === "split" && selectedSession && principal && splitKey ? (
           <SplitWorkbench key={splitKey} storageKey={splitKey} client={client} principal={principal}
             sessions={sessions} pinned={selectedSession} revision={teamRevision}
@@ -1066,7 +1429,7 @@ export function App() {
         </>}
 
         {streamError && (
-          <div style={{ padding: "10px 20px 0" }}>
+          <div className="stream-error-wrap" style={{ padding: "10px 20px 0" }}>
             <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
               <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
               <span>{streamError}</span>
@@ -1099,6 +1462,7 @@ export function App() {
               {canPrompt ? (
                 <Composer
                   key={selectedSession.id}
+                  sessionTitle={sessionDisplayTitle(selectedSession)}
                   status={activeStatus}
                   disabled={
                     connectionState === "disconnected" || activeStatus === "closed"
@@ -1110,6 +1474,11 @@ export function App() {
                   onWithdrawQueued={handleWithdrawQueued}
                   onMoveQueued={handleMoveQueued}
                   onResumeQueue={handleResumeQueue}
+                  onOpenWorktree={toggleWorktreeDrawer}
+                  onToggleTerminal={toggleTerminalView}
+                  onToggleSplit={principal ? toggleSplitView : undefined}
+                  onOpenAutomation={() => setAutomationConsoleOpen(true)}
+                  onOpenInspector={toggleInspectorDrawer}
                 />
               ) : (
                 <div className="composer-wrap">
@@ -1211,6 +1580,32 @@ export function App() {
         principal={principal}
         workspaces={workspaces}
         onClose={() => setHubConsoleOpen(false)}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        theme={theme}
+        teamTabs={teamTabs}
+        canCreateSession={canManageSession}
+        hasSelectedSession={Boolean(selectedSessionId)}
+        sessions={sessions}
+        selectedSessionId={selectedSessionId}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectPillar={selectPillar}
+        onSelectSession={(id) => {
+          setWorkspaceEntry(null);
+          openSingleSession(id);
+        }}
+        onNewSession={() => setNewModalOpen(true)}
+        onToggleSplit={toggleSplitView}
+        onToggleTerminal={toggleTerminalView}
+        onToggleWorktree={toggleWorktreeDrawer}
+        onToggleInspector={toggleInspectorDrawer}
+        onOpenHubConsole={() => setHubConsoleOpen(true)}
+        onOpenAutomationConsole={() => setAutomationConsoleOpen(true)}
+        onOpenTeamConsole={() => setTeamConsoleOpen(true)}
+        onToggleTheme={toggleTheme}
+        onSelectProfile={(p) => void handleSwitchProfile(p)}
       />
     </div>
   );

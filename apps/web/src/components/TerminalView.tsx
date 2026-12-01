@@ -29,19 +29,32 @@ interface PtyControlFrame {
 function terminalTheme(mode: "dark" | "light") {
   if (mode === "light") {
     return {
-      background: "#f8fafc",
-      foreground: "#0f172a",
-      cursor: "#0f766e",
-      selectionBackground: "rgba(15, 118, 110, 0.22)",
+      background: "#f5f7fc",
+      foreground: "#141824",
+      cursor: "#17785f",
+      selectionBackground: "rgba(23, 120, 95, 0.20)",
     };
   }
   return {
-    background: "#0b0e14",
-    foreground: "#e6edf3",
+    background: "#0a0f1e",
+    foreground: "#f2f4fa",
     cursor: "#6cd7ba",
     selectionBackground: "rgba(108, 215, 186, 0.25)",
   };
 }
+
+const MOBILE_PTY_KEYS: { label: string; seq?: string; stickyCtrl?: boolean; title: string }[] = [
+  { label: "Esc", seq: "\x1b", title: "Escape" },
+  { label: "Tab", seq: "\t", title: "Tab 补全" },
+  { label: "Ctrl", stickyCtrl: true, title: "粘滞 Ctrl 组合键" },
+  { label: "↑", seq: "\x1b[A", title: "上箭头" },
+  { label: "↓", seq: "\x1b[B", title: "下箭头" },
+  { label: "←", seq: "\x1b[D", title: "左箭头" },
+  { label: "→", seq: "\x1b[C", title: "右箭头" },
+  { label: "|", seq: "|", title: "管道符 |" },
+  { label: "/", seq: "/", title: "斜杠 /" },
+  { label: "Ctrl+C", seq: "\x03", title: "发送中断信号 (Ctrl+C)" },
+];
 
 export function TerminalView({
   sessionId,
@@ -59,6 +72,8 @@ export function TerminalView({
   const activeSessionRef = useRef(sessionId);
   const liveBufferRef = useRef<string[]>([]);
   const liveBufferBytesRef = useRef(0);
+  const ctrlStickyRef = useRef(false);
+  const sendInputRef = useRef<(seq: string) => void>(() => {});
   const MAX_REPLAY_LIVE_BUFFER = 512 * 1024;
 
   const [connState, setConnState] = useState<PtyConnState>("connecting");
@@ -68,7 +83,12 @@ export function TerminalView({
   });
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [replaying, setReplaying] = useState(false);
+  const [ctrlSticky, setCtrlSticky] = useState(false);
   const [epoch, setEpoch] = useState(0);
+
+  useEffect(() => {
+    ctrlStickyRef.current = ctrlSticky;
+  }, [ctrlSticky]);
 
   useEffect(() => {
     activeSessionRef.current = sessionId;
@@ -136,10 +156,22 @@ export function TerminalView({
       );
       term.write("openmirasim$ ");
       let lineBuf = "";
-      const disposable = term.onData((data) => {
+      const handleMockData = (raw: string) => {
         if (!writableRef.current || replayingRef.current) return;
+        let data = raw;
+        if (ctrlStickyRef.current && data.length === 1) {
+          const code = data.toLowerCase().charCodeAt(0);
+          ctrlStickyRef.current = false;
+          setCtrlSticky(false);
+          if (code >= 97 && code <= 122) {
+            data = String.fromCharCode(code - 96);
+          }
+        }
         for (const ch of data) {
-          if (ch === "\r") {
+          if (ch === "\x03") {
+            lineBuf = "";
+            term.write("^C\r\nopenmirasim$ ");
+          } else if (ch === "\r") {
             term.write("\r\n");
             if (lineBuf.trim()) {
               term.writeln(`mock-pty: ${lineBuf.trim()}`);
@@ -156,7 +188,9 @@ export function TerminalView({
             term.write(ch);
           }
         }
-      });
+      };
+      sendInputRef.current = handleMockData;
+      const disposable = term.onData(handleMockData);
 
       const ro = new ResizeObserver(() => {
         try {
@@ -204,13 +238,27 @@ export function TerminalView({
       }
     };
 
-    const dataDisposable = term.onData((chunk) => {
+    const sendLiveChunk = (chunk: string) => {
       // Never forward terminal replies (e.g. DA/OSC responses triggered by `.cast` escape
       // sequences) or keystrokes to the live PTY while replaying a recording or read-only.
       if (!writableRef.current || replayingRef.current) return;
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(encoder.encode(chunk));
       }
+    };
+    sendInputRef.current = sendLiveChunk;
+
+    const dataDisposable = term.onData((rawChunk) => {
+      let chunk = rawChunk;
+      if (ctrlStickyRef.current && chunk.length === 1) {
+        const code = chunk.toLowerCase().charCodeAt(0);
+        ctrlStickyRef.current = false;
+        setCtrlSticky(false);
+        if (code >= 97 && code <= 122) {
+          chunk = String.fromCharCode(code - 96);
+        }
+      }
+      sendLiveChunk(chunk);
     });
 
     ws.onopen = () => {
@@ -515,6 +563,36 @@ export function TerminalView({
       </div>
 
       <div className="terminal-canvas" ref={hostRef} />
+
+      {writable && (
+        <div className="pty-mobile-bar" role="toolbar" aria-label="移动端终端快捷键">
+          {MOBILE_PTY_KEYS.map((k) => (
+            <button
+              key={k.label}
+              type="button"
+              className={`pty-mobile-key ${k.stickyCtrl && ctrlSticky ? "active" : ""}`}
+              aria-pressed={k.stickyCtrl ? ctrlSticky : undefined}
+              title={k.title}
+              disabled={replaying}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                if (k.stickyCtrl) {
+                  setCtrlSticky((v) => !v);
+                } else if (k.seq) {
+                  if (ctrlStickyRef.current) {
+                    ctrlStickyRef.current = false;
+                    setCtrlSticky(false);
+                  }
+                  sendInputRef.current(k.seq);
+                }
+                termRef.current?.focus();
+              }}
+            >
+              {k.label}
+            </button>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

@@ -1,8 +1,8 @@
 import {
   ArrowLeft, ArrowUpRight, Bot, Cable, CalendarClock, ChartNoAxesColumnIncreasing, Check, ChevronRight, Columns3, FolderOpen, GitCompare, Hash, Inbox, Link2, ListTodo,
-  LogOut, Menu, MessageCircle, Moon, Plus, RefreshCw, Shield, SlidersHorizontal, Sun, TerminalSquare, Users, X,
+  LogOut, Menu, MessageCircle, Moon, Plug, Plus, RefreshCw, Shield, SlidersHorizontal, Sun, TerminalSquare, Users, X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MutableRefObject, type ReactNode } from "react";
 import type { OpenMirasimClient } from "../protocol/client";
 import type { TeamClient, TeamMessage, TeamOverview, TeamRoom, TeamTask } from "../protocol/teamClient";
 import { roleCan, type HarnessDescriptor, type MemberRecord, type Principal, type SessionSummary, type WorkspaceSummary } from "../protocol/types";
@@ -40,12 +40,17 @@ interface WorkspaceProps {
   revision: number; reconnecting: boolean; theme: "dark" | "light"; spaceLabel: string;
   initialView?: WorkspaceEntry; navSeq?: number; onViewChange?: (entry: WorkspaceEntry) => void;
   attentionCount: number; onAttentionChange: () => void;
+  drawerToggleRef?: MutableRefObject<(() => void) | null>;
+  backHandlerRef?: MutableRefObject<(() => boolean) | null>;
+  desktopTopNav?: ReactNode;
+  onOpenHub?: () => void;
   onWorkbench: () => void; onSession: (id: string, turnId?: string, approvalId?: string) => Promise<void>; onSecurity: () => void;
   onDisconnect: () => void; onToggleTheme: () => void;
 }
 
 export function TeamWorkspace({ client, api, principal, harnesses, workspaces, sessions,
   revision, reconnecting, theme, spaceLabel, initialView = "room", navSeq = 0, onViewChange, attentionCount, onAttentionChange,
+  drawerToggleRef, backHandlerRef, desktopTopNav, onOpenHub,
   onWorkbench, onSession, onSecurity, onDisconnect, onToggleTheme }: WorkspaceProps) {
   const [space, setSpace] = useState<TeamOverview | null>(null);
   const [members, setMembers] = useState<MemberRecord[]>([]);
@@ -91,6 +96,36 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
       });
     return () => controller.abort();
   }, [api, client, version]);
+  useEffect(() => {
+    if (!drawerToggleRef) return;
+    drawerToggleRef.current = () => setNavOpen((v) => !v);
+    return () => {
+      drawerToggleRef.current = null;
+    };
+  }, [drawerToggleRef]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (adding) {
+        setAdding(null);
+        return true;
+      }
+      if (navOpen) {
+        setNavOpen(false);
+        return true;
+      }
+      if (thread) {
+        setThread(undefined);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, adding, navOpen, thread]);
+
   useEffect(() => {
     if (!navOpen && !adding && !thread) return;
     const escape = (event: KeyboardEvent) => {
@@ -225,6 +260,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
         <div className="team-nav-group"><div className="team-nav-label">空间</div>
           <button className={`team-nav-item ${view === "assistants" ? "selected" : ""}`} id="nav-team-assistants" onClick={() => selectView("assistants")}><SlidersHorizontal size={15} /><span>空间助手</span></button>
           {pageButton("agents")}
+          {onOpenHub && <button className="team-nav-item" onClick={() => { setNavOpen(false); onOpenHub(); }}><Plug size={15} /><span>MCP &amp; Skills</span></button>}
           {pageButton("usage")}
           {manage && pageButton("invites")}
           <button className="team-nav-item" onClick={onSecurity}><Shield size={15} /><span>团队与安全</span></button>
@@ -240,6 +276,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
       </div>
     </aside>
     <main className="team-main">
+      {desktopTopNav}
       <header className="team-header">
         <button className="icon-btn team-menu" aria-label="打开空间导航" onClick={() => setNavOpen(true)}><Menu size={18} /></button>
         <div className="team-header-titles"><div className="team-breadcrumb">协作空间 <ChevronRight size={11} /> {view === "room" ? roomType : "空间"}</div>

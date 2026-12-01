@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   BookmarkPlus,
+  ClipboardPaste,
   KeyRound,
   Laptop,
   Moon,
@@ -63,6 +64,65 @@ export function ConnectView({
   const [startingLocal, setStartingLocal] = useState(false);
   // A pasted connection code with an invite inside goes to the join form.
   const [joinSeed, setJoinSeed] = useState<string | null>(null);
+  const [joinInviteSeed, setJoinInviteSeed] = useState<string | null>(null);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+
+  const handleSmartPaste = async () => {
+    setLocalError(null);
+    setPasteNotice(null);
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+      setLocalError("当前环境不支持自动读取剪贴板，请直接粘贴到下方输入框");
+      return;
+    }
+    try {
+      const raw = (await navigator.clipboard.readText()).trim();
+      if (!raw) {
+        setPasteNotice("剪贴板为空，请先复制连接码或邀请链接");
+        return;
+      }
+      if (parseInviteUrl(raw)) {
+        setJoinInviteSeed(null);
+        setJoinSeed(raw);
+        setJoining(true);
+        setPasteNotice("已识别邀请链接，已自动切换至加入表单");
+        return;
+      }
+      if (isConnectCode(raw)) {
+        try {
+          const split = splitConnectCode(raw);
+          if (split.invite) {
+            setJoinInviteSeed(null);
+            setJoinSeed(raw);
+            setJoining(true);
+            setPasteNotice("已识别含邀请的连接码，已自动切换至加入表单");
+            return;
+          }
+          setServerUrl(raw);
+          setJoining(false);
+          setPasteNotice("已填入加密网关连接码");
+          return;
+        } catch (err) {
+          setLocalError(errorText(err, "剪贴板中的连接码无效"));
+          return;
+        }
+      }
+      if (/^omi_/i.test(raw)) {
+        setJoinInviteSeed(raw);
+        setJoining(true);
+        setPasteNotice("已识别邀请码，请确认服务器地址并填写显示名");
+        return;
+      }
+      if (/^https?:\/\//i.test(raw)) {
+        setServerUrl(raw);
+        setJoining(false);
+        setPasteNotice("已填入服务器地址");
+        return;
+      }
+      setLocalError("未识别到有效的服务器地址、omc1. 连接码或邀请链接");
+    } catch {
+      setLocalError("读取剪贴板失败，请授予剪贴板权限或手动粘贴");
+    }
+  };
 
   const handleUseLocal = async () => {
     setLocalError(null);
@@ -223,6 +283,18 @@ export function ConnectView({
           <button type="button" aria-pressed={joining} onClick={() => setJoining(true)}>使用邀请加入</button>
         </div>
 
+        <div className="connect-smart-bar">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void handleSmartPaste()}
+          >
+            <ClipboardPaste size={13} />
+            <span>粘贴连接码或邀请链接</span>
+          </button>
+          {pasteNotice && <span className="connect-smart-note">{pasteNotice}</span>}
+        </div>
+
         {!joining && desktopMode && !mobileApp && (
           <div className="connect-actions" id="local-server-row">
             <button
@@ -276,7 +348,14 @@ export function ConnectView({
           </div>
         )}
 
-        {joining ? <JoinSpace key={joinSeed ?? ""} initialServerUrl={joinSeed ?? initialServerUrl} onConnect={onConnectServer} /> : <form onSubmit={(e) => void handleSubmit(e)}>
+        {joining ? (
+          <JoinSpace
+            key={`${joinSeed ?? ""}:${joinInviteSeed ?? ""}`}
+            initialServerUrl={joinSeed ?? initialServerUrl}
+            initialInviteCode={joinInviteSeed ?? undefined}
+            onConnect={onConnectServer}
+          />
+        ) : <form onSubmit={(e) => void handleSubmit(e)}>
           <div className="field">
             <label htmlFor="server-url-input">中心服务器地址或连接码</label>
             <input
@@ -324,7 +403,11 @@ export function ConnectView({
             {desktopMode && (
               <div className="keychain-hint">
                 <KeyRound size={11} />
-                <span>桌面端自动使用系统 Keychain 安全加密保存 Token</span>
+                <span>
+                  {mobileApp
+                    ? "使用本机应用私密加密存储保存访问令牌"
+                    : "桌面端自动使用系统 Keychain 安全加密保存 Token"}
+                </span>
               </div>
             )}
           </div>
