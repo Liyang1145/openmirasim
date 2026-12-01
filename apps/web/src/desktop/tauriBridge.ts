@@ -24,8 +24,21 @@ function getTauriInternals(): TauriInternals | null {
     : null;
 }
 
+/** Inside the Tauri shell (desktop or phone). */
 export function isTauriDesktop(): boolean {
   return getTauriInternals() !== null;
+}
+
+/** Inside the Tauri shell on a phone, where there is no local server or tray. */
+export function isTauriMobile(): boolean {
+  return isTauriDesktop() && /Android|iPhone|iPad/i.test(navigator.userAgent);
+}
+
+/** A Tauri invoke rejects with a plain string; turn any rejection into readable text. */
+export function errorText(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
+  return fallback;
 }
 
 /** Prefix of a gateway connection code (`om_tunnel::CODE_PREFIX`). */

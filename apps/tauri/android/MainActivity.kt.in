@@ -1,0 +1,94 @@
+package __PACKAGE__
+
+import android.content.res.Configuration
+import android.os.Build
+import android.os.Bundle
+import android.view.RoundedCorner
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
+
+/**
+ * Draws edge to edge and tells the web UI about the device: the status and navigation
+ * bars (so the floating nav clears the status bar), the screen's bottom corner radius (so
+ * the composer's corners run concentric with the screen's), the keyboard (the web view
+ * shrinks above it), dark mode, the Material You accent and the system font scale.
+ *
+ * The page reads `window.OmDevice.info()` (JSON) and listens for the `om-device` event.
+ * Written over the generated MainActivity by scripts/android-main-activity.py.
+ */
+class MainActivity : TauriActivity() {
+  @Volatile private var deviceJson: String = "{}"
+  private var webViewRef: WebView? = null
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()
+    super.onCreate(savedInstanceState)
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    webViewRef = webView
+    webView.settings.textZoom = (resources.configuration.fontScale * 100).toInt()
+    webView.addJavascriptInterface(Bridge(), "OmDevice")
+    ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
+      update(v as WebView, insets)
+      insets
+    }
+    ViewCompat.requestApplyInsets(webView)
+  }
+
+  inner class Bridge {
+    @JavascriptInterface
+    fun info(): String = deviceJson
+  }
+
+  private fun update(webView: WebView, insets: WindowInsetsCompat) {
+    val density = resources.displayMetrics.density
+    val bars = insets.getInsets(
+      WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+    )
+    // With the keyboard up the web view ends at the keyboard, so nothing hides under it.
+    val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+    val ime = if (imeVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
+    (webView.layoutParams as? ViewGroup.MarginLayoutParams)?.let {
+      if (it.bottomMargin != ime) {
+        it.bottomMargin = ime
+        webView.layoutParams = it
+      }
+    }
+    var corner = 0
+    if (Build.VERSION.SDK_INT >= 31) {
+      insets.toWindowInsets()
+        ?.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)
+        ?.let { corner = it.radius }
+    }
+    val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+      Configuration.UI_MODE_NIGHT_YES
+    val info = JSONObject()
+    info.put("top", (bars.top / density).toDouble())
+    info.put("left", (bars.left / density).toDouble())
+    info.put("right", (bars.right / density).toDouble())
+    info.put("bottom", if (imeVisible) 0.0 else (bars.bottom / density).toDouble())
+    info.put("cornerBottom", if (imeVisible) 0.0 else (corner / density).toDouble())
+    info.put("dark", dark)
+    if (Build.VERSION.SDK_INT >= 31) {
+      val res = if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600
+      info.put("accent", String.format("#%06X", 0xFFFFFF and getColor(res)))
+    }
+    deviceJson = info.toString()
+    webView.post { webView.evaluateJavascript("window.dispatchEvent(new Event('om-device'))", null) }
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    webViewRef?.let {
+      it.settings.textZoom = (newConfig.fontScale * 100).toInt()
+      ViewCompat.requestApplyInsets(it)
+    }
+  }
+}
