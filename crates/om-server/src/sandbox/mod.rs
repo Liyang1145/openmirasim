@@ -300,10 +300,6 @@ fn program_binds(program: &Path) -> Vec<PathBuf> {
             binds = vec![comps[..end].iter().collect()];
         }
     }
-    if real != program {
-        // Keep the name the agent was configured with resolvable too.
-        binds.push(program.to_path_buf());
-    }
     binds
 }
 
@@ -459,6 +455,18 @@ impl Sandbox for BwrapSandbox {
                     args.extend(["--ro-bind".into(), d.clone(), d]);
                     exposed.push(b);
                 }
+            }
+            if real_program != program && !self.is_covered(&program, &exposed) {
+                let p = program.to_string_lossy().into_owned();
+                if std::fs::symlink_metadata(&program)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    let target = real_program.to_string_lossy().into_owned();
+                    args.extend(["--symlink".into(), target, p]);
+                } else {
+                    args.extend(["--ro-bind".into(), p.clone(), p]);
+                }
+                exposed.push(program.clone());
             }
         }
 

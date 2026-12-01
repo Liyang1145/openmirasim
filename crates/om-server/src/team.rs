@@ -17,13 +17,13 @@ use om_core::team::{
 };
 use om_core::{CoreError, CoreResult};
 use serde::Deserialize;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OnceCell, Semaphore, watch};
 
 const MAX_TASKS: usize = 6;
 const MAX_OUTPUT_BYTES: usize = 48 * 1024;
+const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone)]
 pub(crate) struct TeamService {
@@ -307,6 +307,15 @@ impl TeamService {
         self.db()
             .team_require_requester(&request.room.space_id, &request.requester)
             .await?;
+        let harness = self
+            .orchestrator
+            .registry()
+            .require_for_space(&profile.harness_id, &request.room.space_id)?;
+        if !harness.capabilities().native_approval {
+            return Err(CoreError::InvalidInput(
+                "coordinator assistant requires a harness with native approval".into(),
+            ));
+        }
         let roster_view = roster.iter().map(|profile| serde_json::json!({
             "assistant_id": profile.id, "name": profile.name, "description": profile.description
         })).collect::<Vec<_>>();
@@ -344,6 +353,11 @@ impl TeamService {
         .await;
         if let Err(error) = self.orchestrator.close_session(&session.id).await {
             tracing::debug!(%error, "planner session already ended");
+        }
+        if let Some(workspaces) = self.orchestrator.workspaces()
+            && let Err(error) = workspaces.remove_worktree(&session.id).await
+        {
+            tracing::debug!(%error, session = %session.id, "planner scratch cleanup skipped");
         }
         let output = output.map_err(|_| CoreError::Harness("planner timed out".into()))??;
         let proposal = parse_proposal(&output)?;
@@ -428,23 +442,31 @@ impl TeamService {
     }
 
     fn session_config(&self, assistant: &TeamAssistant, title: &str) -> CoreResult<SessionConfig> {
-        let home = self
-            .db()
-            .path()
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let cwd = std::path::absolute(home)?.to_string_lossy().into_owned();
+        // Always prefer Bubblewrap when configured so Team assistants cannot escape into
+        // the host even if `allow_direct_sandbox` is also enabled.
+        let sandbox = if self.orchestrator.has_bwrap_sandbox() {
+            SandboxMode::Bwrap
+        } else if self.orchestrator.allow_direct_sandbox() {
+            SandboxMode::Direct
+        } else {
+            SandboxMode::Bwrap
+        };
+        // Never use OM_DATA_DIR (where SQLite and credentials live) as a session cwd.
+        let cwd = if sandbox == SandboxMode::Bwrap || self.orchestrator.workspaces().is_some() {
+            String::new()
+        } else {
+            let scratch = std::env::temp_dir().join("openmirasim-team-scratch");
+            std::fs::create_dir_all(&scratch)?;
+            std::path::absolute(&scratch)?
+                .to_string_lossy()
+                .into_owned()
+        };
         Ok(SessionConfig {
             harness_id: assistant.harness_id.clone(),
             cwd,
             workspace_id: assistant.workspace_id.clone(),
             model: assistant.model.clone(),
-            sandbox: if self.orchestrator.allow_direct_sandbox() {
-                SandboxMode::Direct
-            } else {
-                SandboxMode::Bwrap
-            },
+            sandbox,
             title: Some(title.to_owned()),
         })
     }
@@ -494,63 +516,78 @@ impl TeamService {
             }
         };
         let mut output = String::new();
-        while let Some(event) = events.next().await? {
-            match event.payload {
-                EventPayload::QueueItemRemoved { queued_id, reason }
-                    if queued.as_ref() == Some(&queued_id) =>
-                {
-                    let QueueRemoval::Started { turn_id } = reason else {
-                        return Err(CoreError::Harness("assistant prompt left the queue".into()));
-                    };
-                    turn = Some(turn_id);
-                }
-                EventPayload::StatusChanged {
-                    to: SessionStatus::WaitingApproval,
-                    ..
-                } if turn.is_some() => {
-                    if let Some(task) = task {
-                        self.db().team_task_waiting(task, true).await?;
-                        self.notify();
-                    } else {
+        let wait_loop = async {
+            while let Some(event) = events.next().await? {
+                match event.payload {
+                    EventPayload::QueueItemRemoved { queued_id, reason }
+                        if queued.as_ref() == Some(&queued_id) =>
+                    {
+                        let QueueRemoval::Started { turn_id } = reason else {
+                            return Err(CoreError::Harness(
+                                "assistant prompt left the queue".into(),
+                            ));
+                        };
+                        turn = Some(turn_id);
+                    }
+                    EventPayload::QueuePaused { paused: true } if turn.is_none() => {
+                        if let Some(qid) = &queued {
+                            let _ = self.orchestrator.withdraw_queued(session, qid).await;
+                        }
                         return Err(CoreError::Harness(
-                            "coordination requested a tool approval".into(),
+                            "assistant session queue was paused".into(),
                         ));
                     }
-                }
-                EventPayload::StatusChanged {
-                    to: SessionStatus::Running,
-                    ..
-                } if turn.is_some() => {
-                    if let Some(task) = task {
-                        self.db().team_task_waiting(task, false).await?;
-                        self.notify();
+                    EventPayload::StatusChanged {
+                        to: SessionStatus::WaitingApproval,
+                        ..
+                    } if turn.is_some() => {
+                        if let Some(task) = task {
+                            self.db().team_task_waiting(task, true).await?;
+                            self.notify();
+                        } else {
+                            return Err(CoreError::Harness(
+                                "coordination requested a tool approval".into(),
+                            ));
+                        }
                     }
+                    EventPayload::StatusChanged {
+                        to: SessionStatus::Running,
+                        ..
+                    } if turn.is_some() => {
+                        if let Some(task) = task {
+                            self.db().team_task_waiting(task, false).await?;
+                            self.notify();
+                        }
+                    }
+                    EventPayload::StatusChanged {
+                        to: SessionStatus::Closed | SessionStatus::Failed,
+                        ..
+                    } => {
+                        return Err(CoreError::Harness("assistant session ended".into()));
+                    }
+                    EventPayload::AgentMessageChunk {
+                        turn_id,
+                        content: ContentBlock::Text { text },
+                    } if turn.as_ref() == Some(&turn_id) => append_bounded(&mut output, &text),
+                    EventPayload::TurnEnded {
+                        turn_id,
+                        stop_reason,
+                        ..
+                    } if turn.as_ref() == Some(&turn_id) => {
+                        return if stop_reason == StopReason::EndTurn {
+                            Ok(output)
+                        } else {
+                            Err(CoreError::Harness("assistant turn stopped".into()))
+                        };
+                    }
+                    _ => {}
                 }
-                EventPayload::StatusChanged {
-                    to: SessionStatus::Closed | SessionStatus::Failed,
-                    ..
-                } => {
-                    return Err(CoreError::Harness("assistant session ended".into()));
-                }
-                EventPayload::AgentMessageChunk {
-                    turn_id,
-                    content: ContentBlock::Text { text },
-                } if turn.as_ref() == Some(&turn_id) => append_bounded(&mut output, &text),
-                EventPayload::TurnEnded {
-                    turn_id,
-                    stop_reason,
-                    ..
-                } if turn.as_ref() == Some(&turn_id) => {
-                    return if stop_reason == StopReason::EndTurn {
-                        Ok(output)
-                    } else {
-                        Err(CoreError::Harness("assistant turn stopped".into()))
-                    };
-                }
-                _ => {}
             }
-        }
-        Err(CoreError::Harness("assistant event stream ended".into()))
+            Err(CoreError::Harness("assistant event stream ended".into()))
+        };
+        tokio::time::timeout(TURN_TIMEOUT, wait_loop)
+            .await
+            .map_err(|_| CoreError::Harness("assistant turn timed out".into()))?
     }
 }
 

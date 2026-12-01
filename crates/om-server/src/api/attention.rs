@@ -31,6 +31,7 @@ async fn list(
     Extension(p): Extension<Principal>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<AttentionPage>> {
+    gw.team.ready().await?;
     let before = match (q.before_at, q.before_id) {
         (Some(at), Some(id)) => Some(AttentionCursor { at, id }),
         (None, None) => None,
@@ -48,6 +49,7 @@ async fn counts(
     State(gw): State<GatewayState>,
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<AttentionCounts>> {
+    gw.team.ready().await?;
     Ok(Json(gw.team.db().attention_counts(&p).await?))
 }
 
@@ -56,6 +58,7 @@ async fn receipt(
     Extension(p): Extension<Principal>,
     Json(req): Json<SetAttentionReceipt>,
 ) -> ApiResult<StatusCode> {
+    gw.team.ready().await?;
     if gw.team.db().set_attention_receipt(&p, req).await? {
         gw.team.notify();
     }

@@ -462,6 +462,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     if let Some(gateway) = env_non_empty("OM_GATEWAY_URL") {
+        if allow_direct_sandbox && !env_flag("OM_UNSAFE_ALLOW_DIRECT_WITH_GATEWAY") {
+            return Err(
+                "refusing to start: OM_ALLOW_DIRECT_SANDBOX=1 with OM_GATEWAY_URL exposes unsandboxed host sessions remotely; disable direct sandbox or set OM_UNSAFE_ALLOW_DIRECT_WITH_GATEWAY=1"
+                    .into(),
+            );
+        }
         let secret = match env_non_empty("OM_GATEWAY_SECRET_FILE") {
             Some(path) => std::fs::read_to_string(path)?.trim().to_owned(),
             None => env_non_empty("OM_GATEWAY_SECRET")

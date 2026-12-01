@@ -336,4 +336,28 @@ impl Db {
             Ok(result)
         }).await
     }
+
+    /// Lists non-terminal sessions owned by `member_id` so disabling the member can
+    /// immediately terminate their live runtimes and PTYs.
+    pub async fn list_member_live_sessions(
+        &self,
+        member_id: &MemberId,
+    ) -> CoreResult<Vec<SessionId>> {
+        let member_id = member_id.clone();
+        self.read(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id FROM sessions s
+                     JOIN session_access a ON a.session_id = s.id
+                     WHERE a.owner_id = ?1
+                       AND s.status IN ('starting', 'idle', 'running', 'waiting_approval')",
+                )
+                .map_err(storage)?;
+            stmt.query_map([member_id.as_str()], |r| Ok(SessionId(r.get(0)?)))
+                .map_err(storage)?
+                .collect::<Result<_, _>>()
+                .map_err(storage)
+        })
+        .await
+    }
 }

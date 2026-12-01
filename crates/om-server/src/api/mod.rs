@@ -70,9 +70,16 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
+
+/// Fixed WebView origins used by the official Tauri desktop and mobile shells.
+const DESKTOP_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
 
 /// Gateway configuration.
 #[derive(Debug, Clone)]
@@ -321,22 +328,28 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         router = router.fallback_service(service);
     }
 
+    let mut allowed_origins: Vec<HeaderValue> = DESKTOP_ORIGINS
+        .iter()
+        .map(|o| HeaderValue::from_static(o))
+        .collect();
     if let Some(origin) = &state.config.allow_cors_origin
-        && let Ok(val) = origin.parse::<HeaderValue>()
+        && let Ok(val) = origin.trim().trim_end_matches('/').parse::<HeaderValue>()
+        && !allowed_origins.contains(&val)
     {
-        let cors = CorsLayer::new()
-            .allow_origin(val)
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-                Method::OPTIONS,
-            ])
-            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
-        router = router.layer(cors);
+        allowed_origins.push(val);
     }
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+    router = router.layer(cors);
 
     // Never log query strings (e.g. `/ws/events?token=...`) to avoid leaking access tokens.
     let trace = TraceLayer::new_for_http().make_span_with(|req: &http::Request<_>| {
@@ -388,9 +401,18 @@ pub(super) fn validate_ws_origin(
     let Ok(origin) = origin_raw.to_str() else {
         return Err("invalid Origin header".into());
     };
-    let origin = origin.trim();
+    let origin = origin.trim().trim_end_matches('/');
+    if DESKTOP_ORIGINS
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(origin))
+    {
+        return Ok(());
+    }
     if let Some(allowed) = allow_cors_origin
-        && allowed.trim() == origin
+        && allowed
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(origin)
     {
         return Ok(());
     }
@@ -555,10 +577,22 @@ async fn disable_member(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<MemberRecord>> {
-    let member = gw
-        .auth
-        .disable_member(&principal, &MemberId::from(id))
-        .await?;
+    let target = MemberId::from(id);
+    let member = gw.auth.disable_member(&principal, &target).await?;
+    if let Ok(live_sessions) = gw
+        .app
+        .orchestrator
+        .db()
+        .list_member_live_sessions(&target)
+        .await
+    {
+        for sid in live_sessions {
+            gw.pty.kill(&sid);
+            if gw.app.orchestrator.is_session_live(&sid) {
+                let _ = gw.app.orchestrator.close_session(&sid).await;
+            }
+        }
+    }
     Ok(Json(member))
 }
 
@@ -1767,9 +1801,14 @@ async fn list_skills(
     if let Some(ref wid) = ws {
         ensure_workspace_in_space(&gw, &principal, wid).await?;
     }
-    let skills = gw
-        .hub
-        .list_skills(&principal.space_id, query.scope, ws.as_ref());
+    let is_admin = principal.can(Action::ManageWorkspaces);
+    let skills = gw.hub.list_skills(
+        &principal.space_id,
+        &principal.member_id,
+        is_admin,
+        query.scope,
+        ws.as_ref(),
+    );
     Ok(Json(ListSkillsResponse { skills }))
 }
 
@@ -1810,7 +1849,10 @@ async fn update_skill(
     Json(body): Json<UpdateSkillRequest>,
 ) -> ApiResult<Json<SkillRecord>> {
     gw.auth.require(&principal, Action::CreateSession)?;
-    let existing = gw.hub.get_skill(&principal.space_id, &id)?;
+    let is_admin = principal.can(Action::ManageWorkspaces);
+    let existing = gw
+        .hub
+        .get_skill(&principal.space_id, &id, &principal.member_id, is_admin)?;
     require_hub_write(
         &gw,
         &principal,
@@ -1818,7 +1860,13 @@ async fn update_skill(
         existing.workspace_id.as_ref(),
     )
     .await?;
-    let updated = gw.hub.update_skill(&principal.space_id, &id, body)?;
+    let updated = gw.hub.update_skill(
+        &principal.space_id,
+        &id,
+        &principal.member_id,
+        is_admin,
+        body,
+    )?;
     let _ = gw
         .app
         .orchestrator
@@ -1844,7 +1892,13 @@ async fn delete_skill(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::CreateSession)?;
-    let existing = gw.hub.get_skill(&principal.space_id, &id)?;
+    let is_admin = principal.can(Action::ManageWorkspaces);
+    let existing = if is_admin {
+        gw.hub.get_skill_for_admin(&principal.space_id, &id)?
+    } else {
+        gw.hub
+            .get_skill(&principal.space_id, &id, &principal.member_id, false)?
+    };
     require_hub_write(
         &gw,
         &principal,
@@ -1852,7 +1906,9 @@ async fn delete_skill(
         existing.workspace_id.as_ref(),
     )
     .await?;
-    let removed = gw.hub.delete_skill(&principal.space_id, &id)?;
+    let removed =
+        gw.hub
+            .delete_skill(&principal.space_id, &id, &principal.member_id, is_admin)?;
     let _ = gw
         .app
         .orchestrator

@@ -274,6 +274,16 @@ impl Actor {
     async fn check_controller(&self, member: Option<&MemberId>) -> CoreResult<()> {
         if self.scoped {
             self.db.require_scoped_actor(&self.id, member).await?;
+        } else if let Some(member_id) = member {
+            match self.db.get_member(member_id).await {
+                Ok(m) if !m.is_active() || !m.role.can(om_core::auth::Action::PromptSession) => {
+                    return Err(CoreError::Forbidden(
+                        "member is not allowed to control this session".into(),
+                    ));
+                }
+                Ok(_) | Err(CoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }

@@ -4,8 +4,9 @@ use axum::http::{Request, StatusCode};
 use om_core::agent_shares::{IssuedAgentShare, SharedAgentEvents, SharedAgentSession};
 use om_core::auth::Role;
 use om_core::ids::SessionId;
-use om_core::sandbox::SandboxMode;
+use om_core::sandbox::{CommandSpec, SandboxMode};
 use om_core::session::SessionStatus;
+use om_server::acp::AcpHarness;
 use om_server::api::{ApiConfig, AppState, build_router};
 use om_server::auth::{Auth, hash_secret};
 use om_server::db::Db;
@@ -459,11 +460,41 @@ async fn unavailable_bwrap_never_falls_back_to_direct_or_consumes_a_slot() {
 #[tokio::test]
 async fn raw_provider_credentials_prevent_sharing_only_the_affected_harness() {
     let fx = Fixture::new().await;
+    // Stream-CLI harnesses lack native tool approval and cannot be shared with guests.
     fx.orch
         .registry()
         .register(Arc::new(cc_harness(ClaudeCodeConfig::default())));
+    let mut unapproved = profile("private-model");
+    unapproved["harness_id"] = "cc".into();
+    unapproved["name"] = "Stream CLI reviewer".into();
+    let (code, cc_assistant) = fx
+        .api(&fx.owner, "POST", "/team/assistants", unapproved)
+        .await;
+    assert_eq!(code, StatusCode::CREATED);
+    let (code, err) = fx
+        .api(
+            &fx.owner,
+            "POST",
+            MANAGEMENT,
+            json!({"name":"Blocked", "assistant_id":cc_assistant["id"]}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("native tool approval")
+    );
+
+    // An ACP harness with native approval is shareable only when it carries no private
+    // host provider credentials (or when a key proxy is configured).
+    fx.orch.registry().register(Arc::new(AcpHarness::new(
+        "acp-hosted",
+        CommandSpec::new("/bin/true"),
+    )));
     let mut configured = profile("private-model");
-    configured["harness_id"] = "cc".into();
+    configured["harness_id"] = "acp-hosted".into();
     configured["name"] = "Hosted reviewer".into();
     let (code, assistant) = fx
         .api(&fx.owner, "POST", "/team/assistants", configured)
@@ -472,12 +503,10 @@ async fn raw_provider_credentials_prevent_sharing_only_the_affected_harness() {
     let request = json!({"name":"Client", "assistant_id":assistant["id"]});
     let (code, old) = fx.api(&fx.owner, "POST", MANAGEMENT, request.clone()).await;
     assert_eq!(code, StatusCode::CREATED);
-    fx.orch
-        .registry()
-        .register(Arc::new(cc_harness(ClaudeCodeConfig {
-            env: vec![("ANTHROPIC_API_KEY".into(), "test-only-secret".into())],
-            ..Default::default()
-        })));
+    fx.orch.registry().register(Arc::new(AcpHarness::new(
+        "acp-hosted",
+        CommandSpec::new("/bin/true").env("ANTHROPIC_API_KEY", "test-only-secret"),
+    )));
     let (code, err) = fx.api(&fx.owner, "POST", MANAGEMENT, request).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(err["message"].as_str().unwrap().contains("key proxy"));

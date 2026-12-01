@@ -127,6 +127,15 @@ fn continue_task(conn: &Connection, task_id: &str, text: &str) -> CoreResult<()>
     Ok(())
 }
 
+fn assistant_active(conn: &Connection, space_id: &SpaceId, assistant_id: &str) -> CoreResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM team_assistants WHERE id=?1 AND space_id=?2 AND disabled=0)",
+        params![assistant_id, space_id.as_str()],
+        |r| r.get(0),
+    )
+    .map_err(storage)
+}
+
 /// A task's own topic is unambiguous. The original discussion can continue
 /// the task too when the requester has exactly one task there.
 pub(super) fn queue_topic_reply(
@@ -138,10 +147,11 @@ pub(super) fn queue_topic_reply(
 ) -> CoreResult<Option<String>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, thread_id=?3 FROM team_tasks
-         WHERE room_id=?1 AND requester_id=?2 AND archived=0
-         AND (thread_id=?3 OR origin_thread_id=?3)
-         ORDER BY thread_id=?3 DESC LIMIT 2",
+            "SELECT t.id, t.thread_id=?3 FROM team_tasks t
+             JOIN team_assistants a ON a.id=t.assistant_id AND a.disabled=0
+             WHERE t.room_id=?1 AND t.requester_id=?2 AND t.archived=0
+               AND (t.thread_id=?3 OR t.origin_thread_id=?3)
+             ORDER BY t.thread_id=?3 DESC LIMIT 2",
         )
         .map_err(storage)?;
     let candidates = stmt
@@ -360,6 +370,9 @@ impl Db {
                     "restore the task before continuing it".into(),
                 ));
             }
+            if !assistant_active(&tx, &room.space_id, &task.assistant_id)? {
+                return Err(CoreError::NotFound("assistant has been removed".into()));
+            }
             let author = task_member(&tx, &p.space_id, &p.member_id)?;
             append_message(
                 &tx,
@@ -422,7 +435,9 @@ impl Db {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(storage)?;
             let next: Option<(String, String)> = tx.query_row(
                 "UPDATE team_task_inputs SET state='running' WHERE id=(
-                    SELECT i.id FROM team_task_inputs i JOIN team_tasks t ON t.id=i.task_id
+                    SELECT i.id FROM team_task_inputs i
+                    JOIN team_tasks t ON t.id=i.task_id
+                    JOIN team_assistants a ON a.id=t.assistant_id AND a.disabled=0
                     WHERE i.task_id=?1 AND i.state='queued' AND t.archived=0
                     AND NOT EXISTS (SELECT 1 FROM team_task_inputs other WHERE other.task_id=?1 AND other.state='running')
                     ORDER BY i.id LIMIT 1

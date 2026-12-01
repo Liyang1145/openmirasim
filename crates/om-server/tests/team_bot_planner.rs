@@ -48,7 +48,10 @@ impl Harness for Planner {
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
-        HarnessCapabilities::default()
+        HarnessCapabilities {
+            native_approval: true,
+            ..HarnessCapabilities::default()
+        }
     }
 
     async fn start(&self, _ctx: StartContext) -> CoreResult<StartedSession> {

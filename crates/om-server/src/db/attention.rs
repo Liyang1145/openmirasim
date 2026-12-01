@@ -40,6 +40,8 @@ fn inbox_sql() -> String {
              WHERE t.member_id=?2 AND sessions.space_id=?1 AND {VISIBLE}
                AND NOT EXISTS (SELECT 1 FROM team_tasks d
                    WHERE d.session_id=t.session_id AND d.requester_id=?2)
+               AND NOT EXISTS (SELECT 1 FROM agent_share_sessions g
+                   WHERE g.session_id=t.session_id)
         ), task(ref, subref, id, revision, at, title, context, source) AS (
             SELECT t.id, NULL, 'task:' || t.id, t.status || '/' || t.updated_at, t.updated_at, t.title,
                    t.assistant_name || ' · ' || r.title,

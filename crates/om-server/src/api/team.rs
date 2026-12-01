@@ -205,6 +205,14 @@ async fn archive_task(
         .db()
         .archive_team_task(&p, id, request.archived)
         .await?;
+    if request.archived
+        && let Some(sid) = &task.session_id
+    {
+        gw.pty.kill(sid);
+        if gw.app.orchestrator.is_session_live(sid) {
+            let _ = gw.app.orchestrator.close_session(sid).await;
+        }
+    }
     gw.team.notify();
     Ok(Json(task))
 }

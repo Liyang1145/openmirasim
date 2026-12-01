@@ -63,12 +63,30 @@ async fn revoke(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let sessions = gw.team.db().revoke_agent_share(p, id).await?;
+    let mut first_err: Option<CoreError> = None;
     for id in sessions {
-        // The delegate has already lost access. Stop its active harness and revoke
-        // its per-session model grant, including a turn waiting on an approval.
+        // The delegate has already lost access. Stop every active harness and revoke
+        // its per-session model grant, ignoring sessions that already transitioned closed.
         if gw.app.orchestrator.is_session_live(&id) {
-            gw.app.orchestrator.close_session(&id).await?;
+            match gw.app.orchestrator.close_session(&id).await {
+                Ok(())
+                | Err(CoreError::InvalidTransition { .. })
+                | Err(CoreError::NotFound(_)) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        session = %id,
+                        error = %e,
+                        "failed to close revoked share session"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err.into());
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -130,25 +148,29 @@ async fn open(
     Json(_): Json<Empty>,
 ) -> ApiResult<(StatusCode, Json<SharedAgentSession>)> {
     let delegate = grant(&gw, &headers, None).await?;
-    let orch = &gw.app.orchestrator;
-    let s = orch
-        .create_agent_share_session(delegate)
-        .await
-        .map_err(guest_runtime_error)?;
-    // Revocation could race the time between the committed binding and actor startup.
-    if let Err(e) = grant(&gw, &headers, Some(&s.id)).await {
-        orch.close_session(&s.id)
+    // Run session creation + post-revocation cleanup in a detached task so a client
+    // disconnecting mid-request cannot leave an unrevoked share session running.
+    let task_gw = gw.clone();
+    let task_headers = headers;
+    let res = tokio::spawn(async move {
+        let orch = &task_gw.app.orchestrator;
+        let s = orch
+            .create_agent_share_session(delegate)
             .await
             .map_err(guest_runtime_error)?;
-        return Err(e);
-    }
-    Ok((
-        StatusCode::CREATED,
-        Json(SharedAgentSession {
+        // Revocation could race the time between the committed binding and actor startup.
+        if let Err(e) = grant(&task_gw, &task_headers, Some(&s.id)).await {
+            let _ = orch.close_session(&s.id).await;
+            return Err(e);
+        }
+        Ok(SharedAgentSession {
             id: s.id,
             status: s.status,
-        }),
-    ))
+        })
+    })
+    .await
+    .map_err(|e| guest_runtime_error(CoreError::Harness(e.to_string())))??;
+    Ok((StatusCode::CREATED, Json(res)))
 }
 
 async fn session(
@@ -242,8 +264,19 @@ async fn events(
         .workspaces()
         .and_then(|m| m.root().to_str())
         .unwrap_or("");
+    let repo_path = match &session.config.workspace_id {
+        Some(ws_id) => orch
+            .db()
+            .get_workspace(ws_id)
+            .await
+            .ok()
+            .map(|w| w.summary.repo_path)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
     let protected = [
         (session.config.cwd.as_str(), "[workspace]"),
+        (repo_path.as_str(), "[repository]"),
         (root, "[server]"),
         (
             delegate.assistant.instructions.as_str(),
