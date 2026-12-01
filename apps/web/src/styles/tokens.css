@@ -1,0 +1,481 @@
+/* ==========================================================================
+ * OpenMirasim Unified Design Tokens ("Midnight Glass")
+ * Cross-platform token layer for Web, Windows (Tauri v2), and Android/Mobile.
+ * Imported first in apps/web/src/main.tsx.
+ * ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* ---------- 1. Typography (Latin + CJK + Monospace) ---------- */
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", "Hiragino Sans GB",
+    sans-serif;
+  --font-mono: "IBM Plex Mono", "Cascadia Mono", ui-monospace, SFMono-Regular,
+    Menlo, Monaco, Consolas, "Noto Sans Mono CJK SC", monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 21px;
+
+  --leading-tight: 1.32;
+  --leading-normal: 1.56;
+  --leading-relaxed: 1.64;
+  --leading-mono: 1.5;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* ---------- 2. Atmospheric Canvas & Surfaces (Midnight Glass Dark) ---------- */
+  --bg-canvas-top: #111626;
+  --bg-canvas-mid: #1a2138;
+  --bg-canvas-bottom: #27304b;
+  --bg-canvas-solid: #151b2d;
+  --bg-canvas-gradient: linear-gradient(
+    180deg,
+    var(--bg-canvas-top) 0%,
+    var(--bg-canvas-mid) 52%,
+    var(--bg-canvas-bottom) 100%
+  );
+  /* Windows 11 Tauri Mica / Mica Alt translucent atmospheric overlay */
+  --bg-canvas-mica: linear-gradient(
+    180deg,
+    rgba(17, 22, 38, 0.72) 0%,
+    rgba(26, 33, 56, 0.78) 52%,
+    rgba(39, 48, 75, 0.84) 100%
+  );
+
+  --surface-glass: rgba(21, 24, 34, 0.74);
+  --surface-glass-strong: rgba(18, 21, 30, 0.86);
+  --surface-sidebar: rgba(16, 20, 33, 0.82);
+  --surface-card: rgba(20, 23, 33, 0.84);
+  --surface-card-elevated: rgba(26, 31, 45, 0.92);
+  --surface-code: #0c0f18;
+  --surface-input: rgba(16, 19, 28, 0.82);
+  --surface-hover: rgba(255, 255, 255, 0.06);
+  --surface-active: rgba(255, 255, 255, 0.11);
+
+  /* Two-tone glass bubbles */
+  --surface-bubble-ai: rgba(20, 23, 32, 0.78);
+  --surface-bubble-user: rgba(45, 53, 76, 0.76);
+
+  /* Two-zone high-contrast embed cards */
+  --surface-embed-shell: #0e1017;
+  --surface-embed-canvas: #ffffff;
+  --surface-embed-canvas-ink: #141824;
+  --surface-embed-canvas-muted: #505b72;
+  --surface-embed-canvas-dark: #101420;
+
+  /* Signature high-contrast pill navigation & floating circular FAB */
+  --surface-pill: rgba(22, 25, 35, 0.74);
+  --surface-pill-active: #ffffff;
+  --ink-pill-active: #12151f;
+  --ink-pill-inactive: #a4adc2;
+  --surface-fab: rgba(68, 76, 98, 0.76);
+  --avatar-default-bg: #2e6e29;
+  --avatar-default-ink: #ffffff;
+
+  /* ---------- 3. Ink & Semantic Accents (WCAG AA Verified Dark) ---------- */
+  --ink-primary: #f2f4fa;
+  --ink-secondary: #a7b1c6;
+  --ink-muted: #8e99b3;
+
+  --accent-base: #1c8369;
+  --accent-hover-base: #166e58;
+  --accent-soft-base: rgba(46, 184, 148, 0.16);
+  --accent-border-base: rgba(108, 215, 186, 0.3);
+  --accent-text-base: #6cd7ba;
+  --accent-ring-base: rgba(108, 215, 186, 0.48);
+
+  --accent: var(--accent-base);
+  --accent-hover: var(--accent-hover-base);
+  --accent-soft: var(--accent-soft-base);
+  --accent-border: var(--accent-border-base);
+  --accent-text: var(--accent-text-base);
+  --accent-ring: var(--accent-ring-base);
+  --on-accent: #ffffff;
+
+  --amber: #c78320;
+  --amber-fill: #9e610d;
+  --amber-soft: rgba(217, 147, 44, 0.16);
+  --amber-border: rgba(243, 188, 104, 0.34);
+  --amber-text: #f3bc68;
+
+  --danger: #c73e46;
+  --danger-hover: #ad3139;
+  --danger-soft: rgba(217, 79, 86, 0.16);
+  --danger-border: rgba(245, 144, 150, 0.34);
+  --danger-text: #f59096;
+
+  --diff-add-bg: rgba(46, 184, 148, 0.16);
+  --diff-del-bg: rgba(217, 79, 86, 0.17);
+
+  /* ---------- 4. Borders, Blur, Scrims & Elevation ---------- */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-specular: rgba(255, 255, 255, 0.12);
+
+  --blur-glass: 20px;
+  --blur-surface: 14px;
+  --blur-scrim: 12px;
+  --saturate-glass: 1.4;
+
+  --scrim-top-gradient: linear-gradient(
+    180deg,
+    rgba(17, 22, 38, 0.94) 0%,
+    rgba(17, 22, 38, 0.72) 56%,
+    rgba(17, 22, 38, 0) 100%
+  );
+  --scrim-bottom-gradient: linear-gradient(
+    0deg,
+    rgba(39, 48, 75, 0.92) 0%,
+    rgba(39, 48, 75, 0.56) 58%,
+    rgba(39, 48, 75, 0) 100%
+  );
+  --scrim-modal: rgba(6, 9, 18, 0.64);
+
+  --shadow-pill: 0 8px 24px rgba(4, 7, 16, 0.36),
+    inset 0 1px 0 var(--border-specular);
+  --shadow-card: 0 6px 20px rgba(4, 7, 16, 0.28);
+  --shadow-composer: 0 12px 32px rgba(4, 7, 16, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --shadow-fab: 0 6px 18px rgba(4, 7, 16, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-elevated: 0 18px 48px rgba(3, 6, 14, 0.58);
+
+  /* ---------- 5. Radius Hierarchy & Concentric Nesting ---------- */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-bubble: 22px;
+  --radius-embed-inner: 18px;
+  --radius-sheet: 28px;
+  --radius-pill: 999px;
+
+  /* ---------- 6. Unconditional Safe Area & Edge-to-Edge Geometry ---------- */
+  --sa-top: env(safe-area-inset-top, 0px);
+  --sa-bottom: env(safe-area-inset-bottom, 0px);
+  --sa-left: env(safe-area-inset-left, 0px);
+  --sa-right: env(safe-area-inset-right, 0px);
+  --sa-corner-top: 0px;
+  --sa-corner-bottom: 0px;
+  --sa-ime: 0px;
+  --sa-top-fallback: 0px;
+  --sa-top-safe: max(var(--sa-top), env(safe-area-inset-top, 0px), var(--sa-top-fallback));
+  --sa-bottom-safe: max(var(--sa-bottom), env(safe-area-inset-bottom, 0px));
+  --sa-left-safe: max(var(--sa-left), env(safe-area-inset-left, 0px));
+  --sa-right-safe: max(var(--sa-right), env(safe-area-inset-right, 0px));
+  --sa-bottom-occupied: max(var(--sa-bottom-safe), var(--sa-ime));
+
+  /* Concentric floating composer radius (collapses cleanly when IME opens) */
+  --composer-gap: 10px;
+  --composer-h: 54px;
+  --radius-composer-default: 26px;
+  --radius-composer-ime: 20px;
+  --radius-composer: clamp(
+    24px,
+    calc(var(--sa-corner-bottom) - var(--composer-gap) - max(0px, var(--sa-bottom-safe) - 24px)),
+    34px
+  );
+
+  /* ---------- 7. Motion & Micro-Interaction ---------- */
+  --dur-instant: 90ms;
+  --dur-fast: 150ms;
+  --dur-base: 220ms;
+  --dur-slow: 320ms;
+  --dur-sheet: 360ms;
+
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --ease-accel: cubic-bezier(0.3, 0, 0.8, 0.15);
+  --ease-spring-pill: cubic-bezier(0.22, 1.12, 0.36, 1);
+
+  /* ---------- 8. Canonical Z-Index Layers ---------- */
+  --z-base: 1;
+  --z-sticky: 10;
+  --z-scrim-top: 20;
+  --z-composer: 22;
+  --z-fab: 23;
+  --z-floating-nav: 25;
+  --z-drawer-scrim: 30;
+  --z-drawer: 35;
+  --z-sheet-scrim: 40;
+  --z-sheet: 45;
+  --z-modal: 50;
+  --z-toast: 60;
+
+  /* ---------- 9. Expanded Density Defaults (Web / Windows >= 1200px) ---------- */
+  --density-tier: expanded;
+  --tap-target-min: 30px;
+  --nav-ctrl-size: 34px;
+  --nav-float-h: 40px;
+  --scrim-top-h: 48px;
+  --space-page-x: 24px;
+  --space-stream-gap: 18px;
+  --bubble-pad-y: 14px;
+  --bubble-pad-x: 18px;
+  --bubble-font-size: 14px;
+  --input-font-size: 14px;
+  --sidebar-w: 272px;
+  --reading-max-w: 820px;
+}
+
+/* Android cold-start first-paint safety floor before native insets arrive */
+:root[data-platform="android"] {
+  --sa-top-fallback: 28px;
+}
+
+/* ==========================================================================
+ * Ice Mist Light Theme Counterpart
+ * ========================================================================== */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas-top: #e8eef7;
+  --bg-canvas-mid: #dde6f2;
+  --bg-canvas-bottom: #cfdbee;
+  --bg-canvas-solid: #e3eaf5;
+  --bg-canvas-gradient: linear-gradient(
+    180deg,
+    var(--bg-canvas-top) 0%,
+    var(--bg-canvas-mid) 52%,
+    var(--bg-canvas-bottom) 100%
+  );
+  --bg-canvas-mica: linear-gradient(
+    180deg,
+    rgba(232, 238, 247, 0.74) 0%,
+    rgba(221, 230, 242, 0.8) 52%,
+    rgba(207, 219, 238, 0.86) 100%
+  );
+
+  --surface-glass: rgba(255, 255, 255, 0.74);
+  --surface-glass-strong: rgba(255, 255, 255, 0.9);
+  --surface-sidebar: rgba(242, 246, 252, 0.88);
+  --surface-card: rgba(255, 255, 255, 0.9);
+  --surface-card-elevated: rgba(255, 255, 255, 0.97);
+  --surface-code: #eef2f8;
+  --surface-input: rgba(255, 255, 255, 0.92);
+  --surface-hover: rgba(18, 26, 46, 0.05);
+  --surface-active: rgba(18, 26, 46, 0.09);
+
+  --surface-bubble-ai: rgba(255, 255, 255, 0.9);
+  --surface-bubble-user: rgba(212, 224, 244, 0.78);
+
+  --surface-embed-shell: #eef2f8;
+  --surface-embed-canvas: #ffffff;
+  --surface-embed-canvas-ink: #141824;
+  --surface-embed-canvas-muted: #505b72;
+  --surface-embed-canvas-dark: #f4f6fb;
+
+  /* Mirror high-contrast pill: obsidian fill + pure white ink */
+  --surface-pill: rgba(255, 255, 255, 0.72);
+  --surface-pill-active: #151924;
+  --ink-pill-active: #ffffff;
+  --ink-pill-inactive: #4a556c;
+  --surface-fab: rgba(255, 255, 255, 0.88);
+
+  --ink-primary: #141824;
+  --ink-secondary: #475269;
+  --ink-muted: #505b72;
+
+  --accent-base: #17785f;
+  --accent-hover-base: #12604c;
+  --accent-soft-base: rgba(23, 120, 95, 0.11);
+  --accent-border-base: rgba(16, 94, 74, 0.24);
+  --accent-text-base: #105e4a;
+  --accent-ring-base: rgba(23, 120, 95, 0.36);
+
+  --amber: #b36b12;
+  --amber-fill: #94550a;
+  --amber-soft: rgba(179, 107, 18, 0.12);
+  --amber-border: rgba(179, 107, 18, 0.28);
+  --amber-text: #854d08;
+
+  --danger: #be313a;
+  --danger-hover: #a0242c;
+  --danger-soft: rgba(190, 49, 58, 0.11);
+  --danger-border: rgba(190, 49, 58, 0.26);
+  --danger-text: #9e222a;
+
+  --diff-add-bg: rgba(23, 120, 95, 0.12);
+  --diff-del-bg: rgba(190, 49, 58, 0.12);
+
+  --border-subtle: rgba(18, 26, 46, 0.09);
+  --border-strong: rgba(18, 26, 46, 0.17);
+  --border-specular: rgba(255, 255, 255, 0.85);
+
+  --scrim-top-gradient: linear-gradient(
+    180deg,
+    rgba(232, 238, 247, 0.95) 0%,
+    rgba(232, 238, 247, 0.74) 56%,
+    rgba(232, 238, 247, 0) 100%
+  );
+  --scrim-bottom-gradient: linear-gradient(
+    0deg,
+    rgba(207, 219, 238, 0.94) 0%,
+    rgba(207, 219, 238, 0.58) 58%,
+    rgba(207, 219, 238, 0) 100%
+  );
+  --scrim-modal: rgba(15, 22, 38, 0.38);
+
+  --shadow-pill: 0 6px 22px rgba(24, 38, 66, 0.11),
+    inset 0 1px 0 var(--border-specular);
+  --shadow-card: 0 4px 16px rgba(24, 38, 66, 0.08);
+  --shadow-composer: 0 10px 28px rgba(24, 38, 66, 0.13),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-fab: 0 6px 16px rgba(24, 38, 66, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-elevated: 0 16px 40px rgba(18, 30, 54, 0.16);
+}
+
+/* ==========================================================================
+ * Android Material You 8-Variable Dynamic Accent Bridge (Zero color-mix())
+ * Scoped strictly to accent tokens; never overrides pills, canvas, or alerts.
+ * ========================================================================== */
+:root[data-device-accent="true"] {
+  --accent: var(--device-accent, var(--accent-base));
+  --accent-hover: var(--device-accent-hover, var(--accent-hover-base));
+  --accent-soft: var(--device-accent-soft, var(--device-accent-soft-dark, var(--accent-soft-base)));
+  --accent-border: var(--device-accent-border, var(--device-accent-border-dark, var(--accent-border-base)));
+  --accent-text: var(--device-accent-text-dark, var(--accent-text-base));
+  --accent-ring: var(--device-accent-ring-dark, var(--accent-ring-base));
+}
+
+:root[data-device-accent="true"][data-theme="light"] {
+  --accent-soft: var(--device-accent-soft-light, var(--device-accent-soft, var(--accent-soft-base)));
+  --accent-border: var(--device-accent-border-light, var(--device-accent-border, var(--accent-border-base)));
+  --accent-text: var(--device-accent-text-light, var(--accent-text-base));
+  --accent-ring: var(--device-accent-ring-light, var(--accent-ring-base));
+}
+
+/* Collapse concentric composer corner radius cleanly while soft keyboard is open */
+:root[data-ime-open="true"] {
+  --composer-gap: 6px;
+  --radius-composer: var(--radius-composer-ime);
+}
+
+/* ==========================================================================
+ * Platform Density Breakpoints (Medium Tablet / Compact Mobile & Landscape)
+ * ========================================================================== */
+@media (max-width: 1199px) {
+  :root {
+    --density-tier: medium;
+    --tap-target-min: 36px;
+    --nav-ctrl-size: 38px;
+    --nav-float-h: 42px;
+    --scrim-top-h: calc(var(--sa-top-safe) + 56px);
+    --space-page-x: 18px;
+    --space-stream-gap: 16px;
+    --bubble-font-size: 14.5px;
+    --input-font-size: 14.5px;
+    --sidebar-w: 248px;
+    --reading-max-w: 760px;
+  }
+}
+
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
+  :root {
+    --density-tier: compact;
+    --tap-target-min: 44px;
+    --nav-ctrl-size: 46px;
+    --nav-float-h: 46px;
+    --scrim-top-h: calc(var(--sa-top-safe) + 64px);
+    --space-page-x: 12px;
+    --space-stream-gap: 14px;
+    --bubble-pad-y: 14px;
+    --bubble-pad-x: 16px;
+    --bubble-font-size: 15.5px;
+    --input-font-size: 16px;
+    --sidebar-w: min(304px, 86vw);
+    --reading-max-w: 100%;
+  }
+}
+
+/* ==========================================================================
+ * Accessibility & Capability Fallbacks
+ * ========================================================================== */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --surface-glass: rgba(21, 24, 34, 0.94);
+    --surface-glass-strong: rgba(18, 21, 30, 0.97);
+    --surface-pill: rgba(22, 25, 35, 0.95);
+    --surface-bubble-ai: rgba(20, 23, 32, 0.95);
+  }
+  [data-theme="light"] {
+    --surface-glass: rgba(255, 255, 255, 0.95);
+    --surface-glass-strong: rgba(255, 255, 255, 0.98);
+    --surface-pill: rgba(255, 255, 255, 0.96);
+    --surface-bubble-ai: #ffffff;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --blur-glass: 0px;
+    --blur-surface: 0px;
+    --blur-scrim: 0px;
+    --surface-glass: #151925;
+    --surface-glass-strong: #121621;
+    --surface-sidebar: #131826;
+    --surface-pill: #161a26;
+    --surface-bubble-ai: #151925;
+    --surface-bubble-user: #2a334b;
+  }
+  [data-theme="light"] {
+    --surface-glass: #ffffff;
+    --surface-glass-strong: #ffffff;
+    --surface-sidebar: #f2f6fc;
+    --surface-pill: #ffffff;
+    --surface-bubble-ai: #ffffff;
+    --surface-bubble-user: #d3dff3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 0.01ms;
+    --dur-fast: 0.01ms;
+    --dur-base: 0.01ms;
+    --dur-slow: 0.01ms;
+    --dur-sheet: 0.01ms;
+    --ease-spring-pill: linear;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ==========================================================================
+ * Legacy Token Alias Bridge (Zero-Breakage Compatibility Layer)
+ * ========================================================================== */
+:root {
+  --bg-canvas: var(--bg-canvas-solid);
+  --bg-sidebar: var(--surface-sidebar);
+  --bg-surface: var(--surface-card);
+  --bg-surface-hover: var(--surface-hover);
+  --bg-surface-active: var(--surface-active);
+  --bg-code: var(--surface-code);
+  --bg-input: var(--surface-input);
+
+  --text-primary: var(--ink-primary);
+  --text-secondary: var(--ink-secondary);
+  --text-muted: var(--ink-muted);
+
+  /* Backward-compatible alias fixing legacy schedules.css --red reference */
+  --red: var(--danger-text);
+
+  --mobile-nav-h: var(--nav-float-h);
+  --team-rail: var(--sidebar-w);
+  --team-reading-width: var(--reading-max-w);
+}

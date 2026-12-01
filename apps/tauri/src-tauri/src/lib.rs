@@ -2,10 +2,12 @@
 //!
 //! Provides native notifications, token storage (OS keychain on desktops, app-private
 //! storage on phones), multi-server profiles and gateway tunnels around the shared
-//! `apps/web` workbench. Desktops also get the system tray and the local server.
+//! `apps/web` workbench. Desktops also get the system tray, window chrome integration,
+//! and the local server.
 
 pub mod local_server;
 pub mod profiles;
+pub mod window_chrome;
 
 use local_server::{LocalServer, LocalServerInfo};
 use profiles::{
@@ -13,22 +15,26 @@ use profiles::{
     remove_profile, save_token_in_keychain, upsert_profile,
 };
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri_plugin_notification::NotificationExt;
+use window_chrome::{DesktopCapabilities, WindowChromeState};
+
 #[cfg(desktop)]
-use tauri::WindowEvent;
-#[cfg(desktop)]
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_notification::NotificationExt;
+#[cfg(desktop)]
+use tauri::{Emitter, UserAttentionType, WindowEvent};
 
 #[cfg(desktop)]
 const TRAY_ID: &str = "openmirasim-tray";
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 120;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 512;
+#[cfg(any(desktop, test))]
+const MAX_NOTIFICATION_ROUTE_CHARS: usize = 512;
 const NOTIFY_WINDOW: Duration = Duration::from_secs(10);
 const MAX_NOTIFICATIONS_PER_WINDOW: usize = 10;
 
@@ -51,6 +57,19 @@ fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
+#[cfg(any(desktop, test))]
+fn sanitize_notification_route(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NOTIFICATION_ROUTE_CHARS {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn allow_notification_now() -> bool {
     let now = Instant::now();
     let mut queue = NOTIFY_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -66,6 +85,25 @@ fn allow_notification_now() -> bool {
     }
     queue.push_back(now);
     true
+}
+
+fn upsert_local_profile(profiles: &Path, info: &LocalServerInfo) -> Result<(), String> {
+    // The port changes between launches; the profile always points at the live one.
+    let (_, evicted) = upsert_profile(
+        profiles,
+        ServerProfile {
+            id: info.profile_id.clone(),
+            name: "本机".into(),
+            server_url: info.server_url.clone(),
+            last_used_at: now_ms(),
+        },
+    )?;
+    for old_id in evicted {
+        if old_id != local_server::LOCAL_PROFILE_ID {
+            let _ = delete_token_from_keychain(&old_id);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -154,25 +192,38 @@ async fn start_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
         let info = server.start(&root, |token| {
             save_token_in_keychain(local_server::LOCAL_PROFILE_ID, token)
         })?;
-        // The port changes between launches; the profile always points at the live one.
-        let (_, evicted) = upsert_profile(
-            &profiles,
-            ServerProfile {
-                id: info.profile_id.clone(),
-                name: "本机".into(),
-                server_url: info.server_url.clone(),
-                last_used_at: now_ms(),
-            },
-        )?;
-        for old_id in evicted {
-            if old_id != local_server::LOCAL_PROFILE_ID {
-                let _ = delete_token_from_keychain(&old_id);
-            }
-        }
+        upsert_local_profile(&profiles, &info)?;
+        #[cfg(desktop)]
+        let _ = app.emit("om://local-server-changed", &info);
         Ok(info)
     })
     .await
     .map_err(|e| format!("start local server task failed: {e}"))?
+}
+
+/// Stops any running local om-server and starts a fresh instance.
+#[tauri::command]
+async fn restart_local_server(app: AppHandle) -> Result<LocalServerInfo, String> {
+    if cfg!(mobile) {
+        return Err("本机服务端只在桌面端提供；手机请用连接码经网关连接".into());
+    }
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+    let profiles = profiles_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let server = app.state::<LocalServer>();
+        let info = server.restart(&root, |token| {
+            save_token_in_keychain(local_server::LOCAL_PROFILE_ID, token)
+        })?;
+        upsert_local_profile(&profiles, &info)?;
+        #[cfg(desktop)]
+        let _ = app.emit("om://local-server-changed", &info);
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("restart local server task failed: {e}"))?
 }
 
 /// Gateway tunnels opened in this run: connection code -> local URL.
@@ -224,9 +275,170 @@ fn local_server_status(app: AppHandle) -> Option<LocalServerInfo> {
 
 #[tauri::command]
 async fn stop_local_server(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<LocalServer>().stop())
-        .await
-        .map_err(|e| format!("stop local server task failed: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<LocalServer>().stop();
+        #[cfg(desktop)]
+        let _ = app.emit("om://local-server-changed", Option::<LocalServerInfo>::None);
+    })
+    .await
+    .map_err(|e| format!("stop local server task failed: {e}"))
+}
+
+#[tauri::command]
+fn read_local_server_logs(app: AppHandle, limit: Option<usize>) -> Result<Vec<String>, String> {
+    let count = limit.unwrap_or(local_server::MAX_LOG_LINES);
+    Ok(app.state::<LocalServer>().read_logs(count))
+}
+
+#[tauri::command]
+fn open_local_data_dir(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let root = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
+        let dir = local_server::ensure_server_data_dir(&root)?;
+        open_directory_in_shell(&dir)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err("本机数据目录仅在桌面端支持打开".into())
+    }
+}
+
+#[cfg(desktop)]
+fn open_directory_in_shell(dir: &Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map_err(|e| format!("failed to open {}: {e}", dir.display()))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn window_minimize(window: WebviewWindow) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        window
+            .minimize()
+            .map_err(|e| format!("failed to minimize window: {e}"))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: WebviewWindow) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        let maximized = window
+            .is_maximized()
+            .map_err(|e| format!("failed to query maximized state: {e}"))?;
+        if maximized {
+            window
+                .unmaximize()
+                .map_err(|e| format!("failed to unmaximize window: {e}"))?;
+            Ok(false)
+        } else {
+            window
+                .maximize()
+                .map_err(|e| format!("failed to maximize window: {e}"))?;
+            Ok(true)
+        }
+    }
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn window_is_maximized(window: WebviewWindow) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        window
+            .is_maximized()
+            .map_err(|e| format!("failed to query maximized state: {e}"))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn window_close_or_hide(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let hide = app.state::<WindowChromeState>().close_to_tray();
+        if hide {
+            window
+                .hide()
+                .map_err(|e| format!("failed to hide window to tray: {e}"))
+        } else {
+            app.state::<LocalServer>().stop();
+            app.exit(0);
+            Ok(())
+        }
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, window);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn window_start_dragging(window: WebviewWindow) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        window
+            .start_dragging()
+            .map_err(|e| format!("failed to start window dragging: {e}"))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn set_window_theme(window: WebviewWindow, theme: String) -> Result<(), String> {
+    window_chrome::apply_theme(&window, &theme)
+}
+
+#[tauri::command]
+fn get_desktop_capabilities(app: AppHandle) -> Result<DesktopCapabilities, String> {
+    Ok(app.state::<WindowChromeState>().capabilities())
+}
+
+#[tauri::command]
+fn set_close_behavior(app: AppHandle, hide_to_tray: bool) -> Result<(), String> {
+    let chrome = app.state::<WindowChromeState>();
+    chrome.set_close_to_tray(hide_to_tray);
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) -> Result<(), String> {
+    app.state::<LocalServer>().stop();
+    app.exit(0);
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -236,7 +448,12 @@ fn now_ms() -> i64 {
 }
 
 #[tauri::command]
-fn send_native_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+fn send_native_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    route: Option<String>,
+) -> Result<(), String> {
     if !allow_notification_now() {
         return Ok(());
     }
@@ -245,6 +462,13 @@ fn send_native_notification(app: AppHandle, title: String, body: String) -> Resu
     if clean_title.is_empty() && clean_body.is_empty() {
         return Ok(());
     }
+    #[cfg(desktop)]
+    if let Some(clean_route) = sanitize_notification_route(route.as_deref()) {
+        let chrome = app.state::<WindowChromeState>();
+        chrome.set_last_notification_route(Some(clean_route));
+    }
+    #[cfg(mobile)]
+    let _ = route;
     app.notification()
         .builder()
         .title(&clean_title)
@@ -259,15 +483,33 @@ fn update_tray_badge(app: AppHandle, pending_approvals: u32) -> Result<(), Strin
     #[cfg(mobile)]
     let _ = (app, pending_approvals);
     #[cfg(desktop)]
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tooltip = if pending_approvals > 0 {
-            format!("OpenMirasim Workbench — {pending_approvals} 项待审批")
-        } else {
-            "OpenMirasim Workbench".to_string()
-        };
-        let _ = tray.set_tooltip(Some(&tooltip));
+    {
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            let tooltip = if pending_approvals > 0 {
+                format!("OpenMirasim Workbench — {pending_approvals} 项待审批")
+            } else {
+                "OpenMirasim Workbench".to_string()
+            };
+            let _ = tray.set_tooltip(Some(&tooltip));
+            if let Ok(menu) = build_tray_menu(&app, pending_approvals) {
+                let _ = tray.set_menu(Some(menu));
+            }
+        }
+        if pending_approvals > 0 {
+            notify_unfocused_window(&app);
+        }
     }
     Ok(())
+}
+
+#[cfg(desktop)]
+fn notify_unfocused_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if !window.is_focused().unwrap_or(true) {
+        let _ = window.request_user_attention(Some(UserAttentionType::Informational));
+    }
 }
 
 #[cfg(desktop)]
@@ -280,24 +522,50 @@ fn show_main_window(app: &AppHandle) {
 }
 
 #[cfg(desktop)]
-fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    let show_i = MenuItem::with_id(app, "show", "打开工作台", true, None::<&str>)?;
+fn open_pending_approvals(app: &AppHandle) {
+    show_main_window(app);
+    let chrome = app.state::<WindowChromeState>();
+    let route = chrome
+        .take_last_notification_route()
+        .unwrap_or_else(|| "/home?filter=actionable".to_string());
+    let _ = app.emit("om://navigate", route);
+}
+
+#[cfg(desktop)]
+fn build_tray_menu(app: &AppHandle, pending_approvals: u32) -> tauri::Result<Menu<tauri::Wry>> {
+    let label = if pending_approvals > 0 {
+        format!("查看待审批 ({pending_approvals})")
+    } else {
+        "查看待审批".to_string()
+    };
+    let approvals_i = MenuItem::with_id(app, "approvals", label, true, None::<&str>)?;
+    let show_i = MenuItem::with_id(app, "show", "打开 OpenMirasim", true, None::<&str>)?;
     let hide_i = MenuItem::with_id(app, "hide", "隐藏到系统托盘", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
     let quit_i = MenuItem::with_id(app, "quit", "退出 OpenMirasim", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_i, &hide_i, &quit_i])?;
+    Menu::with_items(app, &[&approvals_i, &show_i, &hide_i, &sep, &quit_i])
+}
+
+#[cfg(desktop)]
+fn build_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let menu = build_tray_menu(app.handle(), 0)?;
 
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("OpenMirasim Workbench")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "approvals" => open_pending_approvals(app),
             "show" => show_main_window(app),
             "hide" => {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                app.state::<LocalServer>().stop();
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -323,22 +591,35 @@ pub fn run() {
     tauri::Builder::default()
         .manage(LocalServer::default())
         .manage(Tunnels::default())
+        .manage(WindowChromeState::default())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
                 profiles::init_secret_store(&dir);
             }
             #[cfg(desktop)]
-            build_tray(app)?;
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    let caps = window_chrome::configure_window(&window);
+                    let chrome = app.state::<WindowChromeState>();
+                    chrome.record_window_setup(&caps);
+                }
+                build_tray(app)?;
+            }
             Ok(())
         })
-        .on_window_event(|_window, _event| {
-            // Keep app resident in system tray on close request so approval notifications keep arriving.
+        .on_window_event(|window, event| {
+            // Respect close-to-tray on desktop so approval notifications keep arriving.
             #[cfg(desktop)]
-            if let WindowEvent::CloseRequested { api, .. } = _event {
-                api.prevent_close();
-                let _ = _window.hide();
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let hide = window.state::<WindowChromeState>().close_to_tray();
+                if hide {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
+            #[cfg(mobile)]
+            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             list_server_profiles,
@@ -350,9 +631,21 @@ pub fn run() {
             send_native_notification,
             update_tray_badge,
             start_local_server,
+            restart_local_server,
             local_server_status,
             stop_local_server,
+            read_local_server_logs,
+            open_local_data_dir,
             open_gateway,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_close_or_hide,
+            window_start_dragging,
+            set_window_theme,
+            get_desktop_capabilities,
+            set_close_behavior,
+            quit_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenMirasim desktop shell")
@@ -362,4 +655,18 @@ pub fn run() {
                 app.state::<LocalServer>().stop();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_notification_routes() {
+        assert_eq!(sanitize_notification_route(None), None);
+        assert_eq!(sanitize_notification_route(Some("   ")), None);
+        assert_eq!(sanitize_notification_route(Some("/chat/1\n")), None);
+        let ok = sanitize_notification_route(Some("  /chat/s1?approval=a1  "));
+        assert_eq!(ok.as_deref(), Some("/chat/s1?approval=a1"));
+    }
 }

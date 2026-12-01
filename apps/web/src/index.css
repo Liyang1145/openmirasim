@@ -1,75 +1,4 @@
-:root {
-  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    "PingFang SC", "Noto Sans SC", sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
-    Consolas, monospace;
-
-  /* Dark theme — refined obsidian & mineral teal */
-  --bg-canvas: #0d0f12;
-  --bg-sidebar: #111419;
-  --bg-surface: #161a21;
-  --bg-surface-hover: #1c222b;
-  --bg-surface-active: #202833;
-  --bg-code: #0b0d10;
-  --bg-input: #13171d;
-
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
-
-  --text-primary: #eceef2;
-  --text-secondary: #a1a9b8;
-  --text-muted: #6e7787;
-
-  --accent: #2ea888;
-  --accent-hover: #36bc99;
-  --accent-soft: rgba(46, 168, 136, 0.14);
-  --accent-text: #6cd7ba;
-
-  --amber: #d8963f;
-  --amber-soft: rgba(216, 150, 63, 0.15);
-  --amber-text: #f0b86b;
-
-  --danger: #d95858;
-  --danger-soft: rgba(217, 88, 88, 0.15);
-  --danger-text: #f08a8a;
-
-  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.42);
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-}
-
-[data-theme="light"] {
-  --bg-canvas: #f7f6f2;
-  --bg-sidebar: #efeee9;
-  --bg-surface: #ffffff;
-  --bg-surface-hover: #f3f2ed;
-  --bg-surface-active: #e7e5dd;
-  --bg-code: #f2f1ec;
-  --bg-input: #ffffff;
-
-  --border-subtle: rgba(20, 24, 31, 0.09);
-  --border-strong: rgba(20, 24, 31, 0.17);
-
-  --text-primary: #171a20;
-  --text-secondary: #4e5665;
-  --text-muted: #788192;
-
-  --accent: #1d8a6e;
-  --accent-hover: #17755d;
-  --accent-soft: rgba(29, 138, 110, 0.11);
-  --accent-text: #156e57;
-
-  --amber: #b8731c;
-  --amber-soft: rgba(184, 115, 28, 0.12);
-  --amber-text: #945a11;
-
-  --danger: #c43c3c;
-  --danger-soft: rgba(196, 60, 60, 0.11);
-  --danger-text: #9e2a2a;
-
-  --shadow-elevated: 0 12px 32px rgba(15, 20, 30, 0.12);
-}
+/* Design tokens (:root and [data-theme="light"]) live in ./styles/tokens.css */
 
 *,
 *::before,
@@ -197,8 +126,9 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
-  background: var(--bg-canvas);
+  padding: calc(var(--sa-top-safe) + 20px) calc(16px + var(--sa-right-safe))
+    calc(var(--sa-bottom-occupied) + 20px) calc(16px + var(--sa-left-safe));
+  background: var(--bg-canvas-gradient);
 }
 
 .connect-card {
@@ -359,13 +289,19 @@ button {
   width: 100%;
   overflow: hidden;
   position: relative;
+  background: var(--bg-canvas-gradient);
 }
 
 .sidebar {
-  width: 276px;
+  width: var(--sidebar-w);
   flex-shrink: 0;
   background: var(--bg-sidebar);
+  backdrop-filter: blur(var(--blur-glass));
+  -webkit-backdrop-filter: blur(var(--blur-glass));
   border-right: 1px solid var(--border-subtle);
+  padding-top: var(--sa-top-safe);
+  padding-bottom: var(--sa-bottom-safe);
+  padding-left: var(--sa-left-safe);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -536,19 +472,23 @@ button {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-canvas);
+  position: relative;
+  background: transparent;
 }
 
 .stage-header {
-  height: 54px;
+  min-height: calc(54px + var(--sa-top-safe));
   flex-shrink: 0;
-  padding: 0 18px;
+  padding: calc(10px + var(--sa-top-safe)) calc(18px + var(--sa-right-safe)) 10px
+    calc(18px + var(--sa-left-safe));
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: var(--bg-canvas);
+  background: var(--surface-glass);
+  backdrop-filter: blur(var(--blur-surface));
+  -webkit-backdrop-filter: blur(var(--blur-surface));
 }
 
 .stage-header-left {
@@ -595,6 +535,8 @@ button {
   border-radius: 999px;
   font-family: var(--font-mono);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
@@ -1021,6 +963,11 @@ button {
   flex-shrink: 0;
   border-left: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
+  backdrop-filter: blur(var(--blur-glass));
+  -webkit-backdrop-filter: blur(var(--blur-glass));
+  padding-top: var(--sa-top-safe);
+  padding-bottom: var(--sa-bottom-safe);
+  padding-right: var(--sa-right-safe);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1102,18 +1049,19 @@ button {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.56);
+  background: var(--scrim-modal);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
-  z-index: 40;
+  padding: calc(var(--sa-top-safe) + 16px) calc(16px + var(--sa-right-safe))
+    calc(var(--sa-bottom-occupied) + 16px) calc(16px + var(--sa-left-safe));
+  z-index: var(--z-modal);
 }
 
 .modal-card {
   width: 100%;
   max-width: 460px;
-  background: var(--bg-surface);
+  background: var(--surface-card-elevated);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   padding: 22px;
@@ -1154,12 +1102,12 @@ button {
     top: 0;
     right: 0;
     bottom: 0;
-    z-index: 30;
+    z-index: var(--z-drawer);
     box-shadow: var(--shadow-elevated);
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 768px), (max-height: 500px) and (pointer: coarse) {
   .mobile-only {
     display: inline-flex;
   }
@@ -1169,7 +1117,7 @@ button {
     top: 0;
     left: 0;
     bottom: 0;
-    z-index: 35;
+    z-index: var(--z-drawer);
     transform: translateX(-100%);
     transition: transform 180ms ease;
     box-shadow: var(--shadow-elevated);
@@ -1183,8 +1131,8 @@ button {
     display: block;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.45);
-    z-index: 30;
+    background: var(--scrim-modal);
+    z-index: var(--z-drawer-scrim);
   }
 
   .stage-header {
@@ -1203,6 +1151,9 @@ button {
 /* ---------- Phase 1: Worktree Diff/Files Drawer & Queue Strip ---------- */
 .worktree-drawer {
   width: min(440px, 100vw);
+  padding-top: var(--sa-top-safe);
+  padding-bottom: var(--sa-bottom-safe);
+  padding-right: var(--sa-right-safe);
 }
 
 .drawer-tabs {
@@ -1320,12 +1271,12 @@ button {
 }
 
 .diff-line.add {
-  background: rgba(34, 197, 94, 0.14);
+  background: var(--diff-add-bg);
   color: var(--accent-text);
 }
 
 .diff-line.del {
-  background: rgba(239, 68, 68, 0.14);
+  background: var(--diff-del-bg);
   color: var(--danger-text);
 }
 
@@ -1506,8 +1457,8 @@ button {
   margin-top: 10px;
   padding: 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--accent);
-  background: rgba(108, 215, 186, 0.08);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .token-secret-code {
@@ -1556,7 +1507,10 @@ button {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-canvas);
+  background: transparent;
+  padding-left: var(--sa-left-safe);
+  padding-right: var(--sa-right-safe);
+  padding-bottom: var(--sa-bottom-occupied);
 }
 
 .terminal-toolbar {
@@ -1564,7 +1518,8 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 16px;
+  padding: calc(8px + var(--sa-top-safe)) calc(16px + var(--sa-right-safe)) 8px
+    calc(16px + var(--sa-left-safe));
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
   flex-wrap: wrap;
@@ -1640,7 +1595,7 @@ button {
 }
 
 .profile-chip-del:hover {
-  color: #f87171;
+  color: var(--danger-text);
 }
 
 .profile-save-row {
@@ -1697,8 +1652,8 @@ button {
 .hub-notice {
   padding: 8px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid rgba(108, 215, 186, 0.4);
-  background: rgba(108, 215, 186, 0.1);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
   color: var(--text-primary);
   font-size: 12.5px;
 }

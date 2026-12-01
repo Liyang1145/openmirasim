@@ -286,12 +286,16 @@ export async function startLocalServer(): Promise<{ info: LocalServerInfo; token
 /** Sends a native desktop notification when running inside Tauri v2. */
 export async function sendNativeDesktopNotification(
   title: string,
-  body: string
+  body: string,
+  route?: string
 ): Promise<boolean> {
   const tauri = getTauriInternals();
   if (!tauri) return false;
   try {
-    await tauri.invoke("send_native_notification", { title, body });
+    await tauri.invoke(
+      "send_native_notification",
+      route !== undefined ? { title, body, route } : { title, body }
+    );
     return true;
   } catch {
     return false;
@@ -304,6 +308,146 @@ export async function updateTrayBadge(pendingApprovals: number): Promise<void> {
   if (!tauri) return;
   try {
     await tauri.invoke("update_tray_badge", { pendingApprovals });
+  } catch {
+    // ignore
+  }
+}
+
+/** Capabilities advertised by the native desktop shell (`window_chrome::DesktopCapabilities`). */
+export interface DesktopCapabilities {
+  platform: string;
+  customTitlebar: boolean;
+  backdrop: string;
+  closeToTray: boolean;
+}
+
+export async function getDesktopCapabilities(): Promise<DesktopCapabilities | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  try {
+    return await tauri.invoke<DesktopCapabilities>("get_desktop_capabilities");
+  } catch {
+    return null;
+  }
+}
+
+export async function windowMinimize(): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("window_minimize");
+  } catch {
+    // ignore
+  }
+}
+
+export async function windowToggleMaximize(): Promise<boolean> {
+  const tauri = getTauriInternals();
+  if (!tauri) return false;
+  try {
+    return await tauri.invoke<boolean>("window_toggle_maximize");
+  } catch {
+    return false;
+  }
+}
+
+export async function windowIsMaximized(): Promise<boolean> {
+  const tauri = getTauriInternals();
+  if (!tauri) return false;
+  try {
+    return await tauri.invoke<boolean>("window_is_maximized");
+  } catch {
+    return false;
+  }
+}
+
+export async function windowCloseOrHide(): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("window_close_or_hide");
+  } catch {
+    // ignore
+  }
+}
+
+export async function windowStartDragging(): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("window_start_dragging");
+  } catch {
+    // ignore
+  }
+}
+
+export async function setWindowTheme(theme: "dark" | "light"): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("set_window_theme", { theme });
+  } catch {
+    // ignore
+  }
+}
+
+export async function setCloseBehavior(hideToTray: boolean): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("set_close_behavior", { hideToTray });
+  } catch {
+    // ignore
+  }
+}
+
+export async function quitApp(): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("quit_app");
+  } catch {
+    // ignore
+  }
+}
+
+export async function getLocalServerStatus(): Promise<LocalServerInfo | null> {
+  const tauri = getTauriInternals();
+  if (!tauri) return null;
+  try {
+    return await tauri.invoke<LocalServerInfo | null>("local_server_status");
+  } catch {
+    return null;
+  }
+}
+
+export async function stopLocalServer(): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) throw new Error("本机服务端只能在桌面端停止");
+  await tauri.invoke("stop_local_server");
+}
+
+export async function restartLocalServer(): Promise<LocalServerInfo> {
+  const tauri = getTauriInternals();
+  if (!tauri) throw new Error("本机服务端只能在桌面端重启");
+  return await tauri.invoke<LocalServerInfo>("restart_local_server");
+}
+
+export async function readLocalServerLogs(limit = 80): Promise<string[]> {
+  const tauri = getTauriInternals();
+  if (!tauri) return [];
+  try {
+    return await tauri.invoke<string[]>("read_local_server_logs", { limit });
+  } catch {
+    return [];
+  }
+}
+
+export async function openLocalDataDir(): Promise<void> {
+  const tauri = getTauriInternals();
+  if (!tauri) return;
+  try {
+    await tauri.invoke("open_local_data_dir");
   } catch {
     // ignore
   }
