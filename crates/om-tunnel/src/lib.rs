@@ -217,10 +217,9 @@ impl ConnectCode {
         if c.v != 1 {
             return Err("connection code from a newer version".into());
         }
-        let uri: Uri = c
-            .gw
-            .parse()
-            .map_err(|_| "connection code has an invalid gateway URL".to_string())?;
+        let uri: Uri =
+            c.gw.parse()
+                .map_err(|_| "connection code has an invalid gateway URL".to_string())?;
         let scheme = uri.scheme_str().unwrap_or_default();
         if scheme != "wss" && scheme != "ws" {
             return Err("connection code has no ws:// or wss:// gateway".into());

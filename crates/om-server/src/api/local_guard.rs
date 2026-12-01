@@ -220,9 +220,12 @@ mod tests {
         assert!(p.check(&headers("192.168.1.20:4939", None)).is_ok());
         // Arbitrary DNS names must be allowlisted via OM_ALLOWED_HOSTS to stop DNS rebinding.
         assert_eq!(
-            p.check(&headers("evil.example:4939", Some("http://evil.example:4939")))
-                .unwrap_err()
-                .0,
+            p.check(&headers(
+                "evil.example:4939",
+                Some("http://evil.example:4939")
+            ))
+            .unwrap_err()
+            .0,
             StatusCode::MISDIRECTED_REQUEST
         );
         let p = HostPolicy::for_bind(
@@ -233,7 +236,10 @@ mod tests {
         assert!(p.check(&headers("om.example.com", None)).is_ok());
         assert!(p.check(&headers("192.168.1.20:4939", None)).is_err());
         // HTTP/2 `:authority` without `Host` is accepted; duplicate `Host` is rejected.
-        assert!(p.check_request(&HeaderMap::new(), Some("om.example.com")).is_ok());
+        assert!(
+            p.check_request(&HeaderMap::new(), Some("om.example.com"))
+                .is_ok()
+        );
         let mut dup = headers("om.example.com", None);
         dup.append(header::HOST, "evil.example".parse().unwrap());
         assert_eq!(p.check(&dup).unwrap_err().0, StatusCode::BAD_REQUEST);

@@ -225,10 +225,7 @@ fn stick_to(
     if map.len() >= MAX_STICKY && !map.contains_key(&key) {
         map.retain(|_, s| s.expires > now);
         if map.len() >= MAX_STICKY
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, s)| s.at)
-                .map(|(k, _)| k.clone())
+            && let Some(oldest) = map.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone())
         {
             map.remove(&oldest);
         }

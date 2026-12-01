@@ -1101,6 +1101,7 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
     let resp = match upstream {
         Ok(r) => r,
         Err(e) => {
+            let is_connect = e.is_connect();
             grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 session = %grant.session_id,
@@ -1108,7 +1109,7 @@ async fn handle(proxy: KeyProxy, provider_id: String, rest: String, req: Request
                 error = %e.without_url(),
                 "upstream request failed"
             );
-            if e.is_connect() {
+            if is_connect {
                 settle_rejected(charge).await;
             }
             return error(StatusCode::BAD_GATEWAY, "upstream request failed");
@@ -1336,6 +1337,7 @@ async fn forward_pooled(
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) => {
+                    let is_connect = e.is_connect();
                     grant.upstream_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         session = %grant.session_id,
@@ -1345,7 +1347,7 @@ async fn forward_pooled(
                         "pooled upstream request failed"
                     );
                     router.report(&lease, Outcome::transport());
-                    if !e.is_connect() {
+                    if !is_connect {
                         maybe_ran = true;
                     }
                     if lease.strict {
