@@ -69,9 +69,8 @@ async fn revoke(
         // its per-session model grant, ignoring sessions that already transitioned closed.
         if gw.app.orchestrator.is_session_live(&id) {
             match gw.app.orchestrator.close_session(&id).await {
-                Ok(())
-                | Err(CoreError::InvalidTransition { .. })
-                | Err(CoreError::NotFound(_)) => {}
+                Ok(()) | Err(CoreError::InvalidTransition { .. }) | Err(CoreError::NotFound(_)) => {
+                }
                 Err(e) => {
                     tracing::warn!(
                         session = %id,

@@ -530,8 +530,11 @@ impl TeamService {
                         turn = Some(turn_id);
                     }
                     EventPayload::QueuePaused { paused: true } if turn.is_none() => {
-                        if let Some(qid) = &queued {
-                            let _ = self.orchestrator.withdraw_queued(session, qid).await;
+                        if let Some(qid) = queued.clone() {
+                            let _ = self
+                                .orchestrator
+                                .withdraw_queued(session, qid, Some(actor.clone()))
+                                .await;
                         }
                         return Err(CoreError::Harness(
                             "assistant session queue was paused".into(),

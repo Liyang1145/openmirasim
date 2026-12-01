@@ -1471,7 +1471,11 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(store.get_skill(&space, &alice_skill.id, &bob, false).is_err());
+        assert!(
+            store
+                .get_skill(&space, &alice_skill.id, &bob, false)
+                .is_err()
+        );
         assert!(
             store
                 .update_skill(

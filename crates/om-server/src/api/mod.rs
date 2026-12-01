@@ -1906,9 +1906,9 @@ async fn delete_skill(
         existing.workspace_id.as_ref(),
     )
     .await?;
-    let removed =
-        gw.hub
-            .delete_skill(&principal.space_id, &id, &principal.member_id, is_admin)?;
+    let removed = gw
+        .hub
+        .delete_skill(&principal.space_id, &id, &principal.member_id, is_admin)?;
     let _ = gw
         .app
         .orchestrator

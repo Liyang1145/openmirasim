@@ -458,9 +458,7 @@ impl Sandbox for BwrapSandbox {
             }
             if real_program != program && !self.is_covered(&program, &exposed) {
                 let p = program.to_string_lossy().into_owned();
-                if std::fs::symlink_metadata(&program)
-                    .is_ok_and(|m| m.file_type().is_symlink())
-                {
+                if std::fs::symlink_metadata(&program).is_ok_and(|m| m.file_type().is_symlink()) {
                     let target = real_program.to_string_lossy().into_owned();
                     args.extend(["--symlink".into(), target, p]);
                 } else {
