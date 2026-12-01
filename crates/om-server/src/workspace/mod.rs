@@ -146,8 +146,8 @@ impl WorkspaceManager {
             std::fs::create_dir_all(config.root.join(sub))
                 .map_err(|e| io("creating workspace root", e))?;
         }
-        config.root = canonicalize_clean(&config.root)
-            .map_err(|e| io("resolving workspace root", e))?;
+        config.root =
+            canonicalize_clean(&config.root).map_err(|e| io("resolving workspace root", e))?;
         Ok(Self {
             db,
             config: Arc::new(config),
