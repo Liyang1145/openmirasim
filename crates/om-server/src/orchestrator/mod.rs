@@ -514,7 +514,7 @@ impl Orchestrator {
         let needs_tree = branch
             || config.workspace_id.is_some()
             || config.sandbox == SandboxMode::Bwrap
-            || (access.is_some() && config.cwd.is_empty() && self.workspaces.is_some());
+            || (config.cwd.trim().is_empty() && self.workspaces.is_some());
         let prepared = if needs_tree {
             let mgr = self.workspace_manager()?;
             if let Some(ws_id) = &config.workspace_id {

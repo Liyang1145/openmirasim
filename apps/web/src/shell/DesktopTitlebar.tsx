@@ -122,6 +122,10 @@ export function DesktopTitlebar({
   }, [capabilities.closeToTray]);
 
   useEffect(() => {
+    void refreshLocal();
+  }, [connected, serverUrl, refreshLocal]);
+
+  useEffect(() => {
     let active = true;
     const syncMax = () => {
       void windowIsMaximized().then((m) => {

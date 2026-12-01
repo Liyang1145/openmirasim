@@ -314,13 +314,19 @@ async fn run_cli_turn<A: StreamCliAdapter>(
         }
     };
 
-    let mut command = Command::new(&wrapped.program);
+    let program = crate::harness::probe::resolve_command_program(&wrapped.program);
+    let mut command = Command::new(&program);
     command
         .args(&wrapped.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if wrapped.clear_env {
         command.env_clear();
     }

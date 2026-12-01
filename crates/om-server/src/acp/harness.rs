@@ -283,13 +283,19 @@ impl Harness for AcpHarness {
         base.cwd = Some(cwd.clone());
         let cmd = ctx.sandbox.wrap(&spec, base)?;
 
-        let mut command = Command::new(&cmd.program);
+        let program = crate::harness::probe::resolve_command_program(&cmd.program);
+        let mut command = Command::new(&program);
         command
             .args(&cmd.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         if cmd.clear_env {
             command.env_clear();
         }

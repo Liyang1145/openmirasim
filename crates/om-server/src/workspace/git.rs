@@ -23,9 +23,26 @@ use std::time::Duration;
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Options every server-side git call starts with.
+#[cfg(not(windows))]
 const HARDENING: &[&str] = &[
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "advice.detachedHead=false",
+];
+
+#[cfg(windows)]
+const HARDENING: &[&str] = &[
+    "-c",
+    "core.hooksPath=NUL",
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -94,6 +111,10 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let mut cmd = tokio::process::Command::new(&self.git_bin);
+        #[cfg(not(windows))]
+        let null_config = "/dev/null";
+        #[cfg(windows)]
+        let null_config = "NUL";
         cmd.env_clear()
             .env(
                 "PATH",
@@ -102,7 +123,7 @@ impl Git {
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", null_config)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             // Required by `worktree add` / commits; never used for anything else.
@@ -113,6 +134,23 @@ impl Git {
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .args(HARDENING);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            for key in [
+                "SystemRoot",
+                "WINDIR",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
         for kv in &self.config {
             cmd.arg("-c").arg(kv);
         }

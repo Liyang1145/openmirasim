@@ -41,7 +41,7 @@ export function NewSessionModal({
   const [title, setTitle] = useState("");
   const [harnessId, setHarnessId] = useState(() => catalog[0]?.id ?? "mock");
   const [workspaceId, setWorkspaceId] = useState<string>("");
-  const [cwd, setCwd] = useState("/srv/workspaces/openmirasim");
+  const [cwd, setCwd] = useState("");
   const [sandbox, setSandbox] = useState<SandboxMode>("direct");
 
   const [addingWs, setAddingWs] = useState(false);
@@ -98,7 +98,7 @@ export function NewSessionModal({
     const ok = await onCreate({
       config: {
         harness_id: harnessId,
-        cwd: selectedWs?.repo_path ?? (cwd.trim() || "/srv/workspaces/openmirasim"),
+        cwd: selectedWs?.repo_path ?? cwd.trim(),
         sandbox,
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(title.trim() ? { title: title.trim() } : {}),
@@ -247,7 +247,7 @@ export function NewSessionModal({
                   id="register-ws-path"
                   className="input input-mono"
                   type="text"
-                  placeholder="宿主机仓库绝对路径（如 /srv/repos/app）"
+                  placeholder="宿主机仓库绝对路径（如 D:\projects\app 或 /srv/repos/app）"
                   value={newWsPath}
                   onChange={(e) => setNewWsPath(e.target.value)}
                   onKeyDown={(e) => {
@@ -286,14 +286,14 @@ export function NewSessionModal({
 
           {!workspaceId && (
             <div className="field">
-              <label htmlFor="new-session-cwd">服务端工作区目录（cwd）</label>
+              <label htmlFor="new-session-cwd">工作目录（cwd，可选）</label>
               <input
                 id="new-session-cwd"
                 className="input input-mono"
                 type="text"
                 value={cwd}
                 onChange={(e) => setCwd(e.target.value)}
-                required
+                placeholder="留空自动创建隔离目录，或填绝对路径（如 D:\projects\app）"
               />
             </div>
           )}

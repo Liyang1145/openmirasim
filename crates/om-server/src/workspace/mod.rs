@@ -122,6 +122,23 @@ fn safe_component(s: &str) -> CoreResult<&str> {
     }
 }
 
+/// Canonicalizes a path and, on Windows, strips the `\\?\` verbatim prefix for normal
+/// drive paths so `git` arguments and `git rev-parse --show-toplevel` comparisons match.
+fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    let canon = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(canon)
+}
+
 impl WorkspaceManager {
     /// Creates the root layout. The root is canonicalized.
     pub fn new(db: Db, mut config: WorkspaceConfig) -> CoreResult<Self> {
@@ -129,9 +146,7 @@ impl WorkspaceManager {
             std::fs::create_dir_all(config.root.join(sub))
                 .map_err(|e| io("creating workspace root", e))?;
         }
-        config.root = config
-            .root
-            .canonicalize()
+        config.root = canonicalize_clean(&config.root)
             .map_err(|e| io("resolving workspace root", e))?;
         Ok(Self {
             db,
@@ -145,8 +160,7 @@ impl WorkspaceManager {
     }
 
     fn lock_for(&self, git_common_dir: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let key = Path::new(git_common_dir)
-            .canonicalize()
+        let key = canonicalize_clean(Path::new(git_common_dir))
             .unwrap_or_else(|_| PathBuf::from(git_common_dir));
         self.repo_locks
             .lock()
@@ -199,8 +213,7 @@ impl WorkspaceManager {
                 "repository path must be absolute: {repo_path}"
             )));
         }
-        let path = path
-            .canonicalize()
+        let path = canonicalize_clean(path)
             .map_err(|e| CoreError::InvalidInput(format!("repository path {repo_path}: {e}")))?;
         if path.starts_with(&self.config.root) || self.config.root.starts_with(&path) {
             return Err(CoreError::InvalidInput(
@@ -222,7 +235,8 @@ impl WorkspaceManager {
         let top = git
             .line("rev-parse", ["rev-parse", "--show-toplevel"])
             .await?;
-        if Path::new(&top) != path {
+        let top_canon = canonicalize_clean(Path::new(&top)).unwrap_or_else(|_| PathBuf::from(&top));
+        if top_canon != path {
             return Err(CoreError::InvalidInput(format!(
                 "{} is inside a repository; register its top level {top}",
                 path.display()
@@ -235,9 +249,7 @@ impl WorkspaceManager {
             )
             .await?;
         let common = path_str(
-            &Path::new(&common)
-                .canonicalize()
-                .map_err(|e| io("resolving git dir", e))?,
+            &canonicalize_clean(Path::new(&common)).map_err(|e| io("resolving git dir", e))?,
         );
         if Path::new(&common).starts_with(&self.config.root)
             || self.config.root.starts_with(&common)

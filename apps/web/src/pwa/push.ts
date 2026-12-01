@@ -59,6 +59,13 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
   if (typeof window === "undefined" || !("serviceWorker" in navigator)) {
     return null;
   }
+  // Never register a PWA Service Worker inside the Tauri native shell (`http://tauri.localhost` /
+  // `tauri://localhost`): bundled assets are already local, and a cached SW serves stale bundles
+  // across desktop/mobile app upgrades.
+  const tauri = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  if (tauri) {
+    return null;
+  }
   try {
     return await navigator.serviceWorker.register("/sw.js", { scope: "/" });
   } catch {

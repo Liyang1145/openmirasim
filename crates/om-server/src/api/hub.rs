@@ -520,17 +520,27 @@ fn resolve_command_on_path(cmd: &str) -> Option<PathBuf> {
         if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(cmd);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
         #[cfg(windows)]
-        if p.extension().is_none() {
-            for ext in [".exe", ".cmd", ".bat", ".com"] {
-                let with_ext = dir.join(format!("{cmd}{ext}"));
-                if is_executable_file(&with_ext) {
-                    return Some(with_ext);
+        {
+            if p.extension().is_none() {
+                for ext in [".exe", ".cmd", ".bat", ".com"] {
+                    let with_ext = dir.join(format!("{cmd}{ext}"));
+                    if is_executable_file(&with_ext) {
+                        return Some(with_ext);
+                    }
                 }
+            } else {
+                let candidate = dir.join(cmd);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(cmd);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
             }
         }
     }

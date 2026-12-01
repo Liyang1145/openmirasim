@@ -121,11 +121,40 @@ pub(crate) fn is_safe_path_segment(val: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+#[cfg(windows)]
+fn is_windows_executable_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe" | "cmd" | "bat" | "com"
+    )
+}
+
 /// Resolves `bin` (either a path containing separators or a bare executable name on `PATH`).
 /// Relative entries in `PATH` (such as `.`) are skipped.
+///
+/// On Windows, checks `.exe`, `.cmd`, `.bat`, `.com` extensions before falling back, so
+/// npm's extensionless POSIX shims (e.g. `npm/claude` beside `npm/claude.cmd`) are never
+/// selected and fail with Win32 OS error 193.
 pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
     let p = Path::new(bin);
     if p.components().count() > 1 {
+        #[cfg(windows)]
+        {
+            if p.extension().is_none() {
+                for ext in [".exe", ".cmd", ".bat", ".com"] {
+                    let with_ext = PathBuf::from(format!("{bin}{ext}"));
+                    if is_executable_file(&with_ext) {
+                        return Some(with_ext);
+                    }
+                }
+            }
+            return (is_windows_executable_path(p) && is_executable_file(p))
+                .then(|| p.to_path_buf());
+        }
+        #[cfg(not(windows))]
         return is_executable_file(p).then(|| p.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
@@ -133,21 +162,44 @@ pub fn resolve_executable(bin: &str) -> Option<PathBuf> {
         if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(bin);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
         #[cfg(windows)]
-        if p.extension().is_none() {
-            for ext in [".exe", ".cmd", ".bat", ".com"] {
-                let with_ext = dir.join(format!("{bin}{ext}"));
-                if is_executable_file(&with_ext) {
-                    return Some(with_ext);
+        {
+            if p.extension().is_none() {
+                for ext in [".exe", ".cmd", ".bat", ".com"] {
+                    let with_ext = dir.join(format!("{bin}{ext}"));
+                    if is_executable_file(&with_ext) {
+                        return Some(with_ext);
+                    }
                 }
+            } else {
+                let candidate = dir.join(bin);
+                if is_windows_executable_path(&candidate) && is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(bin);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
             }
         }
     }
     None
+}
+
+/// Resolves a harness program name into a spawnable executable path on Windows
+/// (so `.cmd`/`.bat` shims like `claude.cmd` and `dsh.cmd` launch cleanly),
+/// returning `program` unchanged on Unix or when unresolved.
+pub fn resolve_command_program(program: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(resolved) = resolve_executable(program) {
+            return resolved.to_string_lossy().into_owned();
+        }
+    }
+    program.to_string()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -208,6 +260,11 @@ pub async fn probe_cli_version(binary: &str, version_args: &[&str]) -> CliProbe 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     for key in PROBE_BASE_ENV {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
