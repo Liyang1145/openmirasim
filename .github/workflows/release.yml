@@ -1,0 +1,423 @@
+name: Release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Determine tag and version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$INPUT_TAG"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected semver like v0.1.0 or v0.1.0-rc.1)"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PRERELEASE" = "true" ]; then
+            PRERELEASE="true"
+          elif [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=$TAG version=$VERSION prerelease=$PRERELEASE"
+
+  linux-binaries:
+    name: Linux Binaries (x86_64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld pkg-config libssl-dev libsqlite3-dev
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Web frontend static assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Build Linux release binaries
+        run: |
+          cargo build --release \
+            --bin om-server \
+            --bin om-cli \
+            --bin om-gateway \
+            --bin om-gui-bridge
+
+      - name: Package Linux tarball
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="openmirasim-${RELEASE_TAG}-linux-x86_64"
+          mkdir -p "$STAGE/bin" "$STAGE/web" dist
+
+          for bin in om-server om-cli om-gateway om-gui-bridge; do
+            cp "target/release/$bin" "$STAGE/bin/$bin"
+            strip "$STAGE/bin/$bin" || true
+            chmod +x "$STAGE/bin/$bin"
+          done
+
+          cp -r apps/web/dist/. "$STAGE/web/"
+          [ -f LICENSE ] && cp LICENSE "$STAGE/"
+          [ -f README.md ] && cp README.md "$STAGE/"
+
+          cat > "$STAGE/QUICKSTART.txt" <<'EOF'
+          OpenMirasim Linux x86_64 Binary Bundle
+          ======================================
+
+          Included binaries (./bin/):
+            - om-server      Central server (REST + WebSocket + SQLite + Web UI host)
+            - om-cli         CLI / TUI control plane
+            - om-gateway     Private E2E encrypted relay node
+            - om-gui-bridge  Isolated external GUI bridge process (Xvfb + noVNC)
+
+          Quick start (with bundled Web UI in ./web):
+            OM_STATIC_DIR=./web OM_BIND=0.0.0.0:4939 ./bin/om-server
+
+          Check CLI options:
+            ./bin/om-cli --help
+          EOF
+
+          ARCHIVE="dist/openmirasim-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          tar -czf "$ARCHIVE" "$STAGE"
+          ls -lh "$ARCHIVE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/openmirasim-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows-client:
+    name: Windows Client (x64 exe)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/tauri/src-tauri
+
+      - name: Install dependencies & build Web frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @openmirasim/web build
+
+      - name: Run Windows Tauri Rust tests
+        run: cargo test --manifest-path apps/tauri/src-tauri/Cargo.toml
+
+      - name: Build Windows Tauri client & NSIS installer (.exe)
+        working-directory: apps/tauri
+        shell: pwsh
+        run: pnpm dlx @tauri-apps/cli@^2 build --bundles nsis --ci
+
+      - name: Collect Windows .exe release assets
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $nsisInstaller = Get-ChildItem -Path "apps/tauri/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $nsisInstaller) {
+            throw "NSIS installer (*-setup.exe) not found under apps/tauri/src-tauri/target/release/bundle/nsis"
+          }
+          $setupOut = "dist/OpenMirasim-$env:RELEASE_TAG-windows-x64-setup.exe"
+          Copy-Item $nsisInstaller.FullName $setupOut
+
+          $portableBin = "apps/tauri/src-tauri/target/release/openmirasim-desktop.exe"
+          if (-not (Test-Path $portableBin)) {
+            throw "Portable binary not found at $portableBin"
+          }
+          $portableOut = "dist/OpenMirasim-$env:RELEASE_TAG-windows-x64-portable.exe"
+          Copy-Item $portableBin $portableOut
+
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/OpenMirasim-*-windows-x64-*.exe
+          if-no-files-found: error
+
+  android-apk:
+    name: Android Client (arm64 APK)
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "27.2.12479018"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android platform and NDK
+        run: |
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}"
+          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/tauri/src-tauri
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Android project
+        working-directory: apps/tauri
+        run: pnpm dlx @tauri-apps/cli@^2 android init --ci
+
+      - name: Install brand launcher icons into Android resources
+        working-directory: apps/tauri
+        run: |
+          set -euo pipefail
+          ICON_TMP="$(mktemp -d)"
+          trap 'rm -rf "$ICON_TMP"' EXIT
+          pnpm dlx @tauri-apps/cli@^2 icon src-tauri/icons/icon.png --output "$ICON_TMP"
+          if [ -d "$ICON_TMP/android" ]; then
+            cp -r "$ICON_TMP/android/"* src-tauri/gen/android/app/src/main/res/
+          fi
+
+      - name: Cleartext only to loopback
+        working-directory: apps/tauri
+        run: python3 scripts/android-network-config.py src-tauri/gen/android/app/src/main
+
+      - name: Device-aware MainActivity (insets, screen corners, dark mode, accent)
+        working-directory: apps/tauri
+        run: python3 scripts/android-main-activity.py src-tauri/gen/android/app/src/main/java
+
+      - name: Build release APK (arm64)
+        working-directory: apps/tauri
+        run: pnpm dlx @tauri-apps/cli@^2 android build --apk --target aarch64 --ci
+
+      - name: Zipalign and sign release APK
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/34.0.0"
+          RAW_APK="$(find apps/tauri/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          if [ -z "$RAW_APK" ]; then
+            echo "::error::No Android APK found under build/outputs/apk"
+            exit 1
+          fi
+          echo "Found release APK: $RAW_APK"
+
+          mkdir -p dist
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          "${BUILD_TOOLS}/zipalign" -p -f 4 "$RAW_APK" "${WORK_DIR}/aligned.apk"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Signing with configured ANDROID_KEYSTORE_BASE64 secret..."
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${WORK_DIR}/release.keystore"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+            SIGN_MODE="configured-keystore"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; generating self-signed release key for sideload installability..."
+            keytool -genkeypair -v \
+              -keystore "${WORK_DIR}/release.keystore" \
+              -storepass openmirasim \
+              -keypass openmirasim \
+              -alias openmirasim \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=OpenMirasim, O=OpenMirasim, L=Unknown, ST=Unknown, C=US"
+            KS_PASS="openmirasim"
+            KEY_ALIAS="openmirasim"
+            KEY_PASS="openmirasim"
+            SIGN_MODE="self-signed"
+          fi
+
+          OUT_APK="dist/OpenMirasim-${RELEASE_TAG}-android-arm64.apk"
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks "${WORK_DIR}/release.keystore" \
+            --ks-pass "pass:${KS_PASS}" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            "${WORK_DIR}/aligned.apk"
+
+          "${BUILD_TOOLS}/apksigner" verify --verbose "$OUT_APK"
+          ls -lh "$OUT_APK"
+          echo "Android APK signed ($SIGN_MODE)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/OpenMirasim-*-android-arm64.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, linux-binaries, windows-client, android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -- * > ../SHA256SUMS.txt)
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## OpenMirasim ${RELEASE_TAG}
+
+          ### 下载说明 / Release Assets
+
+          | 平台 | 文件 | 说明 |
+          | --- | --- | --- |
+          | **Linux (x86_64)** | \`openmirasim-${RELEASE_TAG}-linux-x86_64.tar.gz\` | 服务端与命令行完整二进制包（含 \`om-server\`、\`om-cli\`、\`om-gateway\`、\`om-gui-bridge\` 及预构建 Web 前端 \`web/\`） |
+          | **Windows (x64 安装版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-setup.exe\` | Tauri v2 桌面端 NSIS 安装包（无边框自定义标题栏、Windows 11 Mica 材质、系统托盘） |
+          | **Windows (x64 便携版)** | \`OpenMirasim-${RELEASE_TAG}-windows-x64-portable.exe\` | 单文件绿色便携版 Windows 桌面客户端（无需安装） |
+          | **Android (ARM64)** | \`OpenMirasim-${RELEASE_TAG}-android-arm64.apk\` | Android ARM64 客户端安装包（已对齐并签名，可直接侧载安装；适配顶部状态栏安全区与暗/亮双主题） |
+          | **校验和** | \`SHA256SUMS.txt\` | 全部发布包 SHA-256 校验值 |
+
+          ### Linux 快速启动
+
+          \`\`\`bash
+          tar -xzf openmirasim-${RELEASE_TAG}-linux-x86_64.tar.gz
+          cd openmirasim-${RELEASE_TAG}-linux-x86_64
+          OM_STATIC_DIR=./web OM_BIND=0.0.0.0:4939 ./bin/om-server
+          \`\`\`
+
+          > **Android 签名说明**：未配置仓库 \`ANDROID_KEYSTORE_BASE64\` Secret 时，APK 使用自动生成的自签名证书签名（可直接安装）；如需跨版本覆盖升级保留本地数据，请在仓库 Settings → Secrets 中配置 \`ANDROID_KEYSTORE_BASE64\`、\`ANDROID_KEYSTORE_PASSWORD\`、\`ANDROID_KEY_ALIAS\`、\`ANDROID_KEY_PASSWORD\`。
+          EOF
+
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$REPO" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$REPO" --notes-file release-notes.md
+          else
+            ARGS=(
+              release create "$RELEASE_TAG"
+              release-assets/*
+              --repo "$REPO"
+              --target "$GITHUB_SHA"
+              --title "OpenMirasim ${RELEASE_TAG}"
+              --notes-file release-notes.md
+              --generate-notes
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi
