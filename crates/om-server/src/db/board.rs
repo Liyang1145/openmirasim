@@ -301,9 +301,10 @@ fn column_card_ids_excluding(
         )
         .map_err(storage)?;
     let rows = stmt
-        .query_map(params![space_id.as_str(), column.as_str(), exclude_id], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_map(
+            params![space_id.as_str(), column.as_str(), exclude_id],
+            |r| r.get::<_, String>(0),
+        )
         .map_err(storage)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(storage)
 }

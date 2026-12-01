@@ -256,12 +256,7 @@ pub(crate) fn is_safe_inline_mime(content_type: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         essence.as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/webp"
-            | "image/gif"
-            | "text/plain"
-            | "application/json"
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "text/plain" | "application/json"
     )
 }
 
@@ -283,7 +278,10 @@ fn normalize_content_type(raw: Option<&str>) -> String {
             && part.len() <= 60
             && part.bytes().all(|b| {
                 b.is_ascii_alphanumeric()
-                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
             })
     };
     if valid_token(ty) && valid_token(sub) {
@@ -960,7 +958,10 @@ mod tests {
         assert_eq!(sanitize_filename("..."), "unnamed.bin");
         assert_eq!(sanitize_filename("/"), "unnamed.bin");
         assert_eq!(sanitize_filename("\0\r\n   "), "unnamed.bin");
-        assert_eq!(sanitize_filename("设计方案 (终稿).png"), "设计方案 (终稿).png");
+        assert_eq!(
+            sanitize_filename("设计方案 (终稿).png"),
+            "设计方案 (终稿).png"
+        );
 
         let long_name = format!("{}.png", "a".repeat(220));
         let capped = sanitize_filename(&long_name);

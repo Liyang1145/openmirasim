@@ -175,7 +175,11 @@ async fn delete_card(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&principal, Action::PromptSession)?;
     gw.team.ready().await?;
-    let card = gw.team.db().get_board_card(&principal.space_id, &id).await?;
+    let card = gw
+        .team
+        .db()
+        .get_board_card(&principal.space_id, &id)
+        .await?;
     if card.created_by != principal.member_id.as_str() && !principal.can(Action::ManageMembers) {
         return Err(CoreError::Forbidden("仅卡片创建者或空间管理员可以删除此卡片".into()).into());
     }
@@ -230,9 +234,8 @@ async fn delegate_card(
             .as_deref()
             .and_then(|cid| roster.iter().find(|a| a.id == cid).cloned())
             .or_else(|| roster.into_iter().next());
-        fallback.ok_or_else(|| {
-            CoreError::InvalidInput("请先在空间助手中配置可用的 AI 助手".into())
-        })?
+        fallback
+            .ok_or_else(|| CoreError::InvalidInput("请先在空间助手中配置可用的 AI 助手".into()))?
     };
 
     db.team_require_requester(&principal.space_id, &principal.member_id)
