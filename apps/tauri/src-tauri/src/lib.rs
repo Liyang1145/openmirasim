@@ -59,11 +59,12 @@ fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
 
 #[cfg(any(desktop, test))]
 fn sanitize_notification_route(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_NOTIFICATION_ROUTE_CHARS {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
         return None;
     }
-    if trimmed.chars().any(char::is_control) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NOTIFICATION_ROUTE_CHARS {
         return None;
     }
     Some(trimmed.to_string())

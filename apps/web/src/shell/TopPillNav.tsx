@@ -77,7 +77,7 @@ export function TopPillNav({
 
   if (variant === "desktop") {
     return (
-      <nav className="top-pill-desktop" aria-label="工作区导航">
+      <nav className="top-pill-desktop" aria-label="桌面主导航">
         <div className="top-pill-nav" role="tablist" aria-label="主支柱切换">
           {tabs.map((t) => {
             const selected = active === t.id;
