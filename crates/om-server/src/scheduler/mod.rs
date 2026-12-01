@@ -194,7 +194,7 @@ impl Scheduler {
         by: &MemberId,
         enabled: bool,
     ) -> CoreResult<Schedule> {
-        let old = self.schedule_in_space(id, by).await?;
+        let old = self.schedule_visible(id, by).await?;
         self.check_manages(&old, by).await?;
         if enabled {
             self.check_owner(&old.space_id, by, &old.target).await?;
@@ -220,29 +220,41 @@ impl Scheduler {
 
     /// Deletes a schedule; `by` must be its owner or an admin of its space.
     pub async fn delete(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<()> {
-        let s = self.schedule_in_space(id, by).await?;
+        let s = self.schedule_visible(id, by).await?;
         self.check_manages(&s, by).await?;
         self.db().delete_schedule(id).await?;
         self.audit(by, "schedule.deleted", &s).await;
         Ok(())
     }
 
-    /// Loads a schedule in `by`'s space without requiring target-session control (used so
-    /// admins can pause or delete runaway schedules targeting private sessions).
-    async fn schedule_in_space(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<Schedule> {
+    /// Loads a schedule in `by`'s space whose target session (if any) is visible to `by`.
+    /// Keeps private DM sessions hidden (`NotFound`) while still letting admins pause or
+    /// delete runaway schedules targeting visible non-shared sessions.
+    async fn schedule_visible(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<Schedule> {
         let s = self.db().get_schedule(id).await?;
-        match self.db().get_member(by).await {
-            Ok(m) if m.space_id == s.space_id => Ok(s),
-            Ok(_) | Err(CoreError::NotFound(_)) => {
-                Err(CoreError::NotFound(format!("schedule {id}")))
-            }
-            Err(e) => Err(e),
+        let same_space = match self.db().get_member(by).await {
+            Ok(m) if m.space_id == s.space_id => true,
+            Ok(_) | Err(CoreError::NotFound(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if !same_space {
+            return Err(CoreError::NotFound(format!("schedule {id}")));
         }
+        if let ScheduleTarget::Session { session_id, .. } = &s.target {
+            self.db()
+                .can_control_session(session_id, by)
+                .await
+                .map_err(|err| match err {
+                    CoreError::NotFound(_) => CoreError::NotFound(format!("schedule {id}")),
+                    other => other,
+                })?;
+        }
+        Ok(s)
     }
 
     /// Loads a schedule for `by`; a schedule of another space looks like `NotFound`.
     async fn schedule_for(&self, id: &ScheduleId, by: &MemberId) -> CoreResult<Schedule> {
-        let s = self.schedule_in_space(id, by).await?;
+        let s = self.schedule_visible(id, by).await?;
         if let ScheduleTarget::Session { session_id, .. } = &s.target {
             self.db()
                 .require_session_control(session_id, by)
