@@ -183,7 +183,7 @@ impl Gateway {
         peer: Option<SocketAddr>,
     ) -> Result<Option<IpAddr>, &'static str> {
         if self.config.trust_forwarded_for
-            && let Some(last_header) = headers.get_all("x-forwarded-for").iter().last()
+            && let Some(last_header) = headers.get_all("x-forwarded-for").iter().next_back()
         {
             let value = last_header
                 .to_str()
