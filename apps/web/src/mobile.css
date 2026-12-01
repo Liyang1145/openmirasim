@@ -305,7 +305,7 @@ dialog.branch-dialog::backdrop {
   .stage-header,
   .stage-header:has(#view-mode-split),
   .team-header {
-    padding-top: calc(var(--mobile-content-top) - 4px);
+    padding-top: calc(var(--mobile-content-top) + 2px);
     padding-right: calc(12px + var(--sa-right-safe));
     padding-bottom: 6px;
     padding-left: calc(12px + var(--sa-left-safe));

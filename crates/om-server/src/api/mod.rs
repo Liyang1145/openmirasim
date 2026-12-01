@@ -571,6 +571,7 @@ async fn add_member(
         .auth
         .add_member(&principal, &body.display_name, body.role)
         .await?;
+    gw.team.touch_space(&principal.space_id).await?;
     Ok((StatusCode::CREATED, Json(member)))
 }
 
@@ -584,6 +585,7 @@ async fn change_member_role(
         .auth
         .change_role(&principal, &MemberId::from(id), body.role)
         .await?;
+    gw.team.touch_space(&principal.space_id).await?;
     Ok(Json(member))
 }
 
@@ -608,6 +610,7 @@ async fn disable_member(
             }
         }
     }
+    gw.team.touch_space(&principal.space_id).await?;
     Ok(Json(member))
 }
 
@@ -962,6 +965,7 @@ async fn create_session(
             Some(principal.member_id.clone()),
         )
         .await?;
+    gw.team.touch_space(&principal.space_id).await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -983,7 +987,21 @@ async fn resume_session(
     gw.auth.require(&principal, Action::CreateSession)?;
     let sid = SessionId::from(id);
     require_session_control(&gw, &principal, &sid).await?;
+    let private = gw
+        .app
+        .orchestrator
+        .db()
+        .session_access(&sid, &principal)
+        .await?
+        .private;
     let summary = gw.app.orchestrator.resume_session(&sid).await?;
+    if private {
+        gw.team
+            .touch_member(&principal.space_id, &principal.member_id)
+            .await?;
+    } else {
+        gw.team.touch_space(&principal.space_id).await?;
+    }
     Ok(Json(summary))
 }
 
@@ -995,8 +1013,22 @@ async fn close_session(
     gw.auth.require(&principal, Action::CreateSession)?;
     let sid = SessionId::from(id);
     require_session_control(&gw, &principal, &sid).await?;
+    let private = gw
+        .app
+        .orchestrator
+        .db()
+        .session_access(&sid, &principal)
+        .await?
+        .private;
     gw.pty.kill(&sid);
     gw.app.orchestrator.close_session(&sid).await?;
+    if private {
+        gw.team
+            .touch_member(&principal.space_id, &principal.member_id)
+            .await?;
+    } else {
+        gw.team.touch_space(&principal.space_id).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

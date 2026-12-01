@@ -67,7 +67,7 @@ jobs:
         working-directory: apps/tauri
         run: pnpm dlx @tauri-apps/cli@^2 android init --ci
 
-      - name: Cleartext only to loopback
+      - name: Configure Android network security and manifest
         working-directory: apps/tauri
         run: python3 scripts/android-network-config.py src-tauri/gen/android/app/src/main
 

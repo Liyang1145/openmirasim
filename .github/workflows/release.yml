@@ -121,6 +121,9 @@ jobs:
           done
 
           cp -r apps/web/dist/. "$STAGE/web/"
+          cp scripts/install-systemd.sh "$STAGE/install-systemd.sh"
+          sed -i 's/\r$//' "$STAGE/install-systemd.sh"
+          chmod +x "$STAGE/install-systemd.sh"
           [ -f LICENSE ] && cp LICENSE "$STAGE/"
           [ -f README.md ] && cp README.md "$STAGE/"
 
@@ -134,7 +137,15 @@ jobs:
             - om-gateway     Private E2E encrypted relay node
             - om-gui-bridge  Isolated external GUI bridge process (Xvfb + noVNC)
 
-          Quick start (with bundled Web UI in ./web):
+          Install as a systemd service (recommended):
+            sudo ./install-systemd.sh --bind 0.0.0.0:4939
+            # Optional: add --with-gateway and/or --with-gui-bridge
+            # If bubblewrap user namespaces are unavailable in a container/VPS, add --allow-direct-sandbox
+            # Check status / uninstall:
+            sudo ./install-systemd.sh --status
+            sudo ./install-systemd.sh --uninstall
+
+          Quick foreground start (with bundled Web UI in ./web):
             OM_STATIC_DIR=./web OM_BIND=0.0.0.0:4939 ./bin/om-server
 
           Check CLI options:
@@ -315,7 +326,7 @@ jobs:
             cp -r "$ICON_TMP/android/"* src-tauri/gen/android/app/src/main/res/
           fi
 
-      - name: Cleartext only to loopback
+      - name: Configure Android network security and manifest
         working-directory: apps/tauri
         run: python3 scripts/android-network-config.py src-tauri/gen/android/app/src/main
 
@@ -450,11 +461,19 @@ jobs:
           | **Android (ARM64)** | \`OpenMirasim-${RELEASE_TAG}-android-arm64.apk\` | Android ARM64 客户端安装包（已对齐并签名，可直接侧载安装；适配顶部状态栏安全区与暗/亮双主题） |
           | **校验和** | \`SHA256SUMS.txt\` | 全部发布包 SHA-256 校验值 |
 
-          ### Linux 快速启动
+          ### Linux 一键安装为 systemd 服务（推荐）
 
           \`\`\`bash
           tar -xzf openmirasim-${RELEASE_TAG}-linux-x86_64.tar.gz
           cd openmirasim-${RELEASE_TAG}-linux-x86_64
+          sudo ./install-systemd.sh --bind 0.0.0.0:4939
+          # 查看初始 Owner 访问令牌：
+          sudo cat /var/lib/openmirasim/bootstrap-owner.token
+          \`\`\`
+
+          或直接前台快速体验：
+
+          \`\`\`bash
           OM_STATIC_DIR=./web OM_BIND=0.0.0.0:4939 ./bin/om-server
           \`\`\`
 

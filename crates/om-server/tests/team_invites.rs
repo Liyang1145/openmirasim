@@ -436,3 +436,73 @@ async fn space_cap_expiry_and_temporary_credentials_apply_at_claim() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn invite_and_join_lifecycle_bumps_team_revision() {
+    let t = Team::new().await;
+    let rev_after = |token: String, after: i64| {
+        let app = t.app.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/team/changes?after={after}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(2), app.oneshot(req))
+                .await
+                .expect("team/changes should return immediately after a revision bump")
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            v["seq"].as_i64().unwrap()
+        }
+    };
+
+    let inv = t.create(&t.owner_key, "member", true).await;
+    let r1 = rev_after(t.owner_key.clone(), 0).await;
+    assert!(r1 > 0, "create_team_invite should bump revision ({r1} > 0)");
+
+    let secret = claim_secret();
+    let (status, req) = t.join(&inv, "Applicant", &secret).await;
+    assert_eq!(status, StatusCode::OK);
+    let r2 = rev_after(t.owner_key.clone(), r1).await;
+    assert!(
+        r2 > r1,
+        "submit_team_join should bump revision ({r2} > {r1})"
+    );
+
+    let req_id = req["id"].as_str().unwrap();
+    let (status, _) = t.decide(&t.owner_key, req_id, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let r3 = rev_after(t.owner_key.clone(), r2).await;
+    assert!(
+        r3 > r2,
+        "decide_team_join should bump revision ({r3} > {r2})"
+    );
+
+    let (status, _) = t.claim(&secret, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let r4 = rev_after(t.owner_key.clone(), r3).await;
+    assert!(
+        r4 > r3,
+        "claim_team_join should bump revision ({r4} > {r3})"
+    );
+
+    let inv_id = inv["invite"]["id"].as_str().unwrap();
+    let (status, _) = t
+        .http(
+            "DELETE",
+            &format!("{INVITES}/{inv_id}"),
+            Some(&t.owner_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let r5 = rev_after(t.owner_key.clone(), r4).await;
+    assert!(
+        r5 > r4,
+        "revoke_team_invite should bump revision ({r5} > {r4})"
+    );
+}

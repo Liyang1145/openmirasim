@@ -335,6 +335,15 @@ impl Db {
         self.write(move |conn| bump_space(conn, &space)).await
     }
 
+    pub(crate) async fn team_member_changed(
+        &self,
+        space: SpaceId,
+        member: MemberId,
+    ) -> CoreResult<()> {
+        self.write(move |conn| bump(conn, &space, member.as_str()))
+            .await
+    }
+
     pub(crate) async fn team_revision(&self, p: &Principal) -> CoreResult<u64> {
         let (space, member) = (p.space_id.clone(), p.member_id.clone());
         self.read(move |conn| {

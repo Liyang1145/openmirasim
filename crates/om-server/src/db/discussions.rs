@@ -1,8 +1,8 @@
 //! Persistence for multi-agent roundtable discussions and their turn transcripts.
 
 use super::team::{
-    NewMessage, active_assistant, append_message, bump_room, ensure_lobby, id, room_by_id,
-    visible_room,
+    NewMessage, active_assistant, append_message, bump_room, bump_space, ensure_lobby, id,
+    room_by_id, visible_room,
 };
 use super::{Db, enum_str, from_json, parse_enum, storage, to_json};
 use om_core::auth::Principal;
@@ -294,6 +294,19 @@ impl Db {
                 ],
             )
             .map_err(storage)?;
+            if let Some(card_id) = rec.board_card_id.as_deref() {
+                let updated = tx
+                    .execute(
+                        "UPDATE team_board_cards
+                         SET discussion_id = ?1, updated_at = ?2
+                         WHERE space_id = ?3 AND id = ?4",
+                        params![discussion_id, now, rec.space_id.as_str(), card_id],
+                    )
+                    .map_err(storage)?;
+                if updated > 0 {
+                    bump_space(&tx, &rec.space_id)?;
+                }
+            }
             let room = room_by_id(&tx, &rec.room_id)?;
             bump_room(&tx, &room)?;
             let created = discussion_by_id(&tx, &rec.space_id, &discussion_id)?;
@@ -753,5 +766,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn create_discussion_links_board_card_and_bumps_space_revision() {
+        let (_temp, db, p, room, anchor) = setup_fixture().await;
+        let card = db
+            .create_board_card(
+                &p.space_id,
+                &p.member_id,
+                crate::db::board::CreateBoardCard {
+                    title: "Linked Kanban task".into(),
+                    description: "Needs roundtable review".into(),
+                    column: crate::db::board::BoardColumn::Todo,
+                    priority: crate::db::board::BoardPriority::P1,
+                    labels: vec![],
+                    assignee_member_id: None,
+                    assignee_assistant_id: None,
+                    session_id: None,
+                    discussion_id: None,
+                    linked_file_ids: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(card.discussion_id.is_none());
+
+        let rev_before = db.team_revision(&p).await.unwrap();
+        let created = db
+            .create_discussion(CreateDiscussionRecord {
+                space_id: p.space_id.clone(),
+                room_id: room.id.clone(),
+                thread_id: anchor.id.clone(),
+                topic: "Linked discussion".into(),
+                mode: DiscussionMode::Review,
+                participant_ids: vec!["a1".into(), "a2".into()],
+                max_rounds: 2,
+                board_card_id: Some(card.id.clone()),
+                created_by: p.member_id.clone(),
+            })
+            .await
+            .unwrap();
+
+        let reloaded = db.get_board_card(&p.space_id, &card.id).await.unwrap();
+        assert_eq!(reloaded.discussion_id.as_deref(), Some(created.id.as_str()));
+        assert!(db.team_revision(&p).await.unwrap() > rev_before);
     }
 }

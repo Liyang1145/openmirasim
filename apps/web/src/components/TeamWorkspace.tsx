@@ -80,6 +80,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
   const [discussionDraft, setDiscussionDraft] = useState<{
     topic?: string;
     boardCardId?: string;
+    discussionId?: string;
   }>();
   const [navOpen, setNavOpen] = useState(false);
   const [adding, setAdding] = useState<"channel" | "direct" | null>(null);
@@ -215,6 +216,10 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
     });
     selectView("discussions");
   }
+  function openDiscussion(discussionId: string) {
+    setDiscussionDraft({ discussionId });
+    selectView("discussions");
+  }
   async function shareFileToRoom(targetRoomId: string, file: TeamFileRecord) {
     const sizeText = formatBytes(file.size_bytes);
     const noteLine = file.note.trim() ? `\n备注：${file.note.trim()}` : "";
@@ -333,12 +338,13 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
         {view === "discussions" && <div className="team-page-scroll"><AgentDiscussionPanel client={api.discussions}
           assistants={space.assistants} rooms={space.rooms} revision={version} canWrite={canWrite}
           initialTopic={discussionDraft?.topic} initialBoardCardId={discussionDraft?.boardCardId}
+          initialDiscussionId={discussionDraft?.discussionId}
           onClearInitial={clearDiscussionDraft} onOpenThread={(rid, tid, title) => openThread(rid, tid, title)}
           onOpenSession={sid => void workSession(sid)} /></div>}
         {view === "board" && <div className="team-page-scroll"><TeamKanban client={api.board} members={members}
           assistants={space.assistants} sessions={sessions} revision={version} canWrite={canWrite} canAdmin={manage}
           currentMemberId={principal.member_id} onOpenSession={sid => void workSession(sid)}
-          onStartDiscussion={startDiscussionFromCard} onOpenDiscussion={() => selectView("discussions")} /></div>}
+          onStartDiscussion={startDiscussionFromCard} onOpenDiscussion={openDiscussion} /></div>}
         {view === "files" && filesClient && <div className="team-page-scroll"><QuickFileTransfer client={filesClient}
           members={members} sessions={sessions} rooms={space.rooms} revision={version} canWrite={canWrite} canAdmin={manage}
           currentMemberId={principal.member_id} onShareToRoom={shareFileToRoom} onOpenSession={sid => void workSession(sid)} /></div>}

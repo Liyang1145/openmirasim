@@ -17,10 +17,16 @@ import type { WorkspaceSummary } from "../../apps/web/src/generated/WorkspaceSum
 import type { WorktreeInfo } from "../../apps/web/src/generated/WorktreeInfo";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
+const EXE_EXT = process.platform === "win32" ? ".exe" : "";
 const SERVER_BIN =
-  process.env.OM_SERVER_BIN ?? path.join(REPO_ROOT, "target/debug/om-server");
+  process.env.OM_SERVER_BIN ??
+  path.join(REPO_ROOT, `target/debug/om-server${EXE_EXT}`);
 const STATIC_DIR = path.join(REPO_ROOT, "apps/web/dist");
 const TOKEN = "phase0-fullstack-e2e-token";
+
+function removeDirSafe(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
+}
 
 async function findFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -75,7 +81,17 @@ async function stopServer(child: ChildProcess): Promise<void> {
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
   });
-  child.kill("SIGTERM");
+  if (process.platform === "win32" && child.pid) {
+    try {
+      execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+      });
+    } catch {
+      child.kill();
+    }
+  } else {
+    child.kill("SIGTERM");
+  }
   await Promise.race([
     exited,
     new Promise<void>((resolve) =>
@@ -263,7 +279,7 @@ test("automation, attention inbox and conversation branches use the live gateway
     if (rootTmp) {
       const resolved = path.resolve(rootTmp);
       if (path.dirname(resolved) === path.resolve(os.tmpdir()) && path.basename(resolved).startsWith("om-workflow-e2e-")) {
-        fs.rmSync(resolved, { recursive: true, force: true });
+        removeDirSafe(resolved);
       }
     }
   }
@@ -345,7 +361,7 @@ test("members join and follow Mira Bot's work in the same browser space", async 
     if (dataDir) {
       const resolved = path.resolve(dataDir);
       if (path.dirname(resolved) === path.resolve(os.tmpdir()) && path.basename(resolved).startsWith("om-team-e2e-")) {
-        fs.rmSync(resolved, { recursive: true, force: true });
+        removeDirSafe(resolved);
       }
     }
   }
@@ -487,7 +503,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       expect(unexpectedErrors).toEqual([]);
     } finally {
       await stopServer(server);
-      fs.rmSync(dataDir, { recursive: true, force: true });
+      removeDirSafe(dataDir);
     }
   });
 
@@ -611,7 +627,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       expect(consoleErrors).toEqual([]);
     } finally {
       await stopServer(server);
-      fs.rmSync(rootTmp, { recursive: true, force: true });
+      removeDirSafe(rootTmp);
     }
   });
 
@@ -620,7 +636,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
   }) => {
     const GUI_BRIDGE_BIN =
       process.env.OM_GUI_BRIDGE_BIN ??
-      path.join(REPO_ROOT, "target/debug/om-gui-bridge");
+      path.join(REPO_ROOT, `target/debug/om-gui-bridge${EXE_EXT}`);
     expect(fs.existsSync(SERVER_BIN)).toBe(true);
     expect(fs.existsSync(GUI_BRIDGE_BIN)).toBe(true);
     expect(fs.existsSync(path.join(STATIC_DIR, "index.html"))).toBe(true);
@@ -773,7 +789,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
     } finally {
       await stopServer(server);
       await stopServer(bridge);
-      fs.rmSync(rootTmp, { recursive: true, force: true });
+      removeDirSafe(rootTmp);
     }
   });
 
@@ -910,7 +926,7 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       expect(consoleErrors).toEqual([]);
     } finally {
       await stopServer(server);
-      fs.rmSync(dataDir, { recursive: true, force: true });
+      removeDirSafe(dataDir);
     }
   });
 
@@ -1045,11 +1061,16 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
         timeout: 10_000,
       });
 
+      const stdioCmd =
+        process.platform === "win32"
+          ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe")
+          : "/bin/sh";
+      const stdioArgs = process.platform === "win32" ? "/c exit 0" : "-c true";
       await page.locator("#mcp-name-input").fill("github");
       await page.locator("#mcp-scope-select").selectOption("workspace");
       await page.locator("#mcp-transport-select").selectOption("stdio");
-      await page.locator("#mcp-command-input").fill("/bin/sh");
-      await page.locator("#mcp-args-input").fill("-c true");
+      await page.locator("#mcp-command-input").fill(stdioCmd);
+      await page.locator("#mcp-args-input").fill(stdioArgs);
       await page.locator("#mcp-env-keys-input").fill("REPO_GH_TOKEN");
       await page.locator("#confirm-create-mcp-btn").click();
       await expect(page.locator("#mcp-servers-list")).toContainText(
@@ -1111,7 +1132,178 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       expect(consoleErrors).toEqual([]);
     } finally {
       await stopServer(server);
-      fs.rmSync(rootTmp, { recursive: true, force: true });
+      removeDirSafe(rootTmp);
+    }
+  });
+
+  test("Multi-client real-time sync: live join request push, Kanban-to-Discussion exact linkage, and shared session push", async ({
+    browser,
+  }) => {
+    test.setTimeout(90_000);
+    expect(fs.existsSync(SERVER_BIN)).toBe(true);
+    expect(fs.existsSync(path.join(STATIC_DIR, "index.html"))).toBe(true);
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "om-multiclient-e2e-"));
+    const port = await findFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const server = startServer(port, dataDir);
+
+    const ownerCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const peerCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const ownerPage = await ownerCtx.newPage();
+    const peerPage = await peerCtx.newPage();
+
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+    for (const p of [ownerPage, peerPage]) {
+      p.on("pageerror", (err) => pageErrors.push(err.message));
+      p.on("response", (res) => {
+        if (res.status() >= 400) {
+          const pathname = new URL(res.url()).pathname;
+          if (!(res.status() === 404 && pathname === "/api/v1/connect-code")) {
+            unexpectedHttpErrors.push(`${res.status()} ${pathname}`);
+          }
+        }
+      });
+    }
+
+    try {
+      await waitForHealthz(baseUrl);
+      const api = async <T>(method: string, pathname: string, body?: unknown, status = 200): Promise<T> => {
+        const res = await fetch(`${baseUrl}/api/v1${pathname}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const text = await res.text();
+        expect(res.status, `${method} ${pathname} -> ${text}`).toBe(status);
+        return text ? (JSON.parse(text) as T) : (undefined as T);
+      };
+
+      // Seed two mock assistants for multi-agent discussions
+      for (const [name, description] of [
+        ["架构师助手", "负责设计评审"],
+        ["安全审计助手", "负责边界审查"],
+      ]) {
+        await api("POST", "/team/assistants", {
+          name,
+          description,
+          harness_id: "mock",
+        }, 201);
+      }
+
+      // Owner signs in and opens Team -> 成员邀请
+      await ownerPage.goto(baseUrl);
+      await ownerPage.locator("#server-url-input").fill(baseUrl);
+      await ownerPage.locator("#access-token-input").fill(TOKEN);
+      await ownerPage.locator("#connect-submit-btn").click();
+      await ownerPage.getByRole("button", { name: "协作空间", exact: true }).click();
+      await expect(ownerPage.locator("#team-workspace")).toBeVisible();
+      await ownerPage.getByRole("button", { name: "成员邀请", exact: true }).click();
+      await ownerPage.getByLabel("加入前需要管理员批准").check();
+      await ownerPage.getByRole("button", { name: "生成邀请链接" }).click();
+      const inviteInput = ownerPage.getByLabel("新邀请链接");
+      await expect(inviteInput).toBeVisible();
+      const inviteLink = await inviteInput.inputValue();
+
+      // 1. Peer submits join request; Owner MUST receive it live WITHOUT clicking refresh!
+      await peerPage.goto(inviteLink);
+      await peerPage.locator("#join-name").fill("实时协作者");
+      await peerPage.locator("#join-submit").click();
+      await expect(peerPage.getByText("已提交加入申请", { exact: false })).toBeVisible();
+
+      await expect(ownerPage.getByText("实时协作者", { exact: true })).toBeVisible({
+        timeout: 10_000,
+      });
+      await ownerPage.getByRole("button", { name: "批准", exact: true }).click();
+      await expect(ownerPage.getByText("实时协作者", { exact: true })).not.toBeVisible();
+
+      // Peer claims token and enters Team workspace
+      await peerPage.locator("#join-submit").click();
+      const peerTeamBtn = peerPage.getByRole("button", { name: "协作空间", exact: true });
+      const peerLobbyBtn = peerPage.getByRole("button", { name: "大厅", exact: true });
+      await expect(peerTeamBtn.or(peerLobbyBtn).first()).toBeVisible({ timeout: 10_000 });
+      if (await peerTeamBtn.isVisible()) await peerTeamBtn.click();
+      await expect(peerLobbyBtn).toBeVisible();
+
+      // 2. Create Kanban card via API and start a linked multi-agent discussion via UI
+      const cardTopic = "验证看板与讨论双向精准联动";
+      await api("POST", "/team/board/cards", {
+        title: cardTopic,
+        description: "确保卡片创建讨论后反写 discussion_id 且点击查看讨论能精准定位",
+        priority: "p1",
+        status: "todo",
+      }, 201);
+
+      await ownerPage.getByRole("button", { name: "团队看板", exact: true }).click();
+      const card = ownerPage.locator(".kanban-card").filter({ hasText: cardTopic });
+      await expect(card).toBeVisible({ timeout: 10_000 });
+      await card.getByRole("button", { name: "多 Agent 讨论" }).click();
+      await expect(ownerPage.getByRole("button", { name: "开始多 Agent 讨论" })).toBeVisible({
+        timeout: 10_000,
+      });
+      await ownerPage.getByRole("button", { name: "开始多 Agent 讨论" }).click();
+      await expect(ownerPage.locator(".disc-detail-topic")).toContainText(cardTopic, {
+        timeout: 10_000,
+      });
+
+      // Create a second, newer unrelated discussion so items[0] is NOT the card's discussion
+      const overview = await api<{
+        rooms: { id: string; kind: string }[];
+        assistants: { id: string }[];
+      }>("GET", "/team");
+      const newerTopic = "更新的无关讨论话题";
+      await api("POST", "/team/discussions", {
+        room_id: overview.rooms[0].id,
+        topic: newerTopic,
+        mode: "round_robin",
+        max_rounds: 1,
+        participant_ids: [overview.assistants[0].id, overview.assistants[1].id],
+      }, 201);
+
+      // Return to Kanban: card MUST now show "查看讨论" and clicking it MUST open cardTopic (not newerTopic)!
+      await ownerPage.getByRole("button", { name: "团队看板", exact: true }).click();
+      const linkedCard = ownerPage.locator(".kanban-card").filter({ hasText: cardTopic });
+      const viewDiscBtn = linkedCard.getByRole("button", { name: "查看讨论", exact: true });
+      await expect(viewDiscBtn).toBeVisible({ timeout: 10_000 });
+      await viewDiscBtn.click();
+      await expect(ownerPage.locator(".disc-detail-topic")).toContainText(cardTopic, {
+        timeout: 10_000,
+      });
+
+      // 3. Peer also sees the card's "查看讨论" live and opens the exact linked discussion
+      await peerPage.getByRole("button", { name: "团队看板", exact: true }).click();
+      const peerCard = peerPage.locator(".kanban-card").filter({ hasText: cardTopic });
+      await expect(peerCard.getByRole("button", { name: "查看讨论", exact: true })).toBeVisible({
+        timeout: 10_000,
+      });
+      await peerCard.getByRole("button", { name: "查看讨论", exact: true }).click();
+      await expect(peerPage.locator(".disc-detail-topic")).toContainText(cardTopic, {
+        timeout: 10_000,
+      });
+
+      // 4. Shared session created by Owner pushes live revision to Peer's session sidebar without reload
+      const sharedTitle = "多端实时推送共享会话";
+      await peerPage.locator("#open-work-sessions").click();
+      await expect(peerPage.locator(".sidebar")).toBeVisible({ timeout: 10_000 });
+      await api<SessionSummary>("POST", "/team/sessions", {
+        config: { harness_id: "mock", cwd: dataDir, sandbox: "direct", title: sharedTitle },
+        shared: true,
+      }, 201);
+      await expect(peerPage.locator(".sidebar").getByText(sharedTitle)).toBeVisible({
+        timeout: 10_000,
+      });
+
+      expect(pageErrors).toEqual([]);
+      expect(unexpectedHttpErrors).toEqual([]);
+    } finally {
+      await ownerCtx.close();
+      await peerCtx.close();
+      await stopServer(server);
+      removeDirSafe(dataDir);
     }
   });
 });

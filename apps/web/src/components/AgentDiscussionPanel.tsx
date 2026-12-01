@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useAndroidBackStack } from "../desktop/device";
 import {
   DISCUSSION_MODE_META,
   DISCUSSION_STATUS_LABELS,
@@ -46,6 +47,7 @@ export interface AgentDiscussionPanelProps {
   canWrite: boolean;
   initialTopic?: string;
   initialBoardCardId?: string;
+  initialDiscussionId?: string;
   onClearInitial?: () => void;
   onOpenThread?: (roomId: string, threadId: string, title: string) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -98,6 +100,7 @@ export function AgentDiscussionPanel({
   canWrite,
   initialTopic,
   initialBoardCardId,
+  initialDiscussionId,
   onClearInitial,
   onOpenThread,
   onOpenSession,
@@ -117,10 +120,10 @@ export function AgentDiscussionPanel({
   const roomById = useMemo(() => new Map(rooms.map((r) => [r.id, r])), [rooms]);
 
   const [discussions, setDiscussions] = useState<AgentDiscussion[] | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialDiscussionId ?? null);
   const [detail, setDetail] = useState<DiscussionDetail | null>(null);
   const [filter, setFilter] = useState<FilterScope>("all");
-  const [mobileDetail, setMobileDetail] = useState(false);
+  const [mobileDetail, setMobileDetail] = useState(Boolean(initialDiscussionId));
 
   // New discussion collapsible form state
   const [composerOpen, setComposerOpen] = useState(false);
@@ -141,6 +144,18 @@ export function AgentDiscussionPanel({
 
   const summaryRef = useRef<HTMLDivElement>(null);
 
+  useAndroidBackStack(() => {
+    if (composerOpen) {
+      setComposerOpen(false);
+      return true;
+    }
+    if (mobileDetail) {
+      setMobileDetail(false);
+      return true;
+    }
+    return false;
+  });
+
   const bump = useCallback(() => setManualTick((n) => n + 1), []);
 
   // Keep default room initialized once rooms arrive
@@ -157,8 +172,17 @@ export function AgentDiscussionPanel({
     }
   }, [composerOpen, selectedAssistants.length, assistants]);
 
-  // Consume external handoff (e.g. "多 Agent 讨论" from Team Kanban card)
+  // Consume external handoff (e.g. "查看讨论" or "多 Agent 讨论" from Team Kanban card)
   useEffect(() => {
+    if (initialDiscussionId) {
+      setComposerOpen(false);
+      setFilter("all");
+      setSelectedId(initialDiscussionId);
+      setMobileDetail(true);
+      setError("");
+      onClearInitial?.();
+      return;
+    }
     if (!canWrite) return;
     if (!initialTopic && !initialBoardCardId) return;
     setComposerOpen(true);
@@ -172,6 +196,7 @@ export function AgentDiscussionPanel({
     onClearInitial?.();
   }, [
     canWrite,
+    initialDiscussionId,
     initialTopic,
     initialBoardCardId,
     assistants,

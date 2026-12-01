@@ -617,3 +617,96 @@ async fn quick_file_transfer_upload_sha256_xss_guard_drop_and_delete() {
     let (status, _, _) = fx.raw(&viewer, "GET", &png_dl, Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn board_card_discussion_backlinks_card_and_bumps_team_revision() {
+    let fx = SuiteFx::new().await;
+    let (_, alice) = fx.member("Alice", "member").await;
+    let (_, bob) = fx.member("Bob", "member").await;
+    let arch = fx.assistant("架构师", "系统架构").await;
+    let qa = fx.assistant("审计员", "安全审计").await;
+
+    let card: Value = fx
+        .json(
+            &alice,
+            "POST",
+            "/api/v1/team/board/cards",
+            json!({
+                "title": "卡片关联多 Agent 讨论",
+                "description": "创建讨论时必须自动回写 board card discussion_id",
+                "priority": "p1",
+                "status": "todo",
+            }),
+        )
+        .await;
+    let card_id = card["id"].as_str().unwrap().to_owned();
+    assert!(card["discussion_id"].is_null());
+
+    let before: Value = fx
+        .json(&bob, "GET", "/api/v1/team/changes?after=0", Value::Null)
+        .await;
+    let rev_before = before["seq"].as_i64().unwrap();
+
+    let (status, _, bytes) = fx
+        .raw(
+            &alice,
+            "POST",
+            "/api/v1/team/discussions",
+            json!({
+                "topic": "卡片关联多 Agent 讨论",
+                "participant_ids": [arch.id, qa.id],
+                "mode": "round_robin",
+                "max_rounds": 1,
+                "board_card_id": card_id,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&bytes).unwrap();
+    let disc_id = created["id"].as_str().unwrap().to_owned();
+
+    // Board card now has discussion_id back-linked and team revision bumped for peers.
+    let board: Value = fx
+        .json(&bob, "GET", "/api/v1/team/board/cards", Value::Null)
+        .await;
+    let cards = board["cards"].as_array().unwrap();
+    let linked = cards
+        .iter()
+        .find(|c| c["id"].as_str() == Some(card_id.as_str()))
+        .expect("card should exist");
+    assert_eq!(linked["discussion_id"].as_str(), Some(disc_id.as_str()));
+
+    let after: Value = fx
+        .json(&bob, "GET", "/api/v1/team/changes?after=0", Value::Null)
+        .await;
+    assert!(
+        after["seq"].as_i64().unwrap() > rev_before,
+        "creating a board-linked discussion must advance team revision"
+    );
+
+    // Creating a shared team session also advances peer's team revision.
+    let rev_before_sess = after["seq"].as_i64().unwrap();
+    let _: SessionSummary = fx
+        .json(
+            &alice,
+            "POST",
+            "/api/v1/team/sessions",
+            json!({
+                "config": {
+                    "harness_id": "mock",
+                    "cwd": fx.temp.path().to_string_lossy(),
+                    "sandbox": "direct",
+                    "title": "Peer Synced Session",
+                },
+                "shared": true,
+            }),
+        )
+        .await;
+    let after_sess: Value = fx
+        .json(&bob, "GET", "/api/v1/team/changes?after=0", Value::Null)
+        .await;
+    assert!(
+        after_sess["seq"].as_i64().unwrap() > rev_before_sess,
+        "creating a shared team session must advance team revision"
+    );
+}

@@ -1,6 +1,6 @@
 import { Check, Copy, Link2, RefreshCw, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { withInvite } from "../desktop/tauriBridge";
+import { copyTextToClipboard, resolveShareableServerUrl, withInvite } from "../desktop/tauriBridge";
 import { type TeamClient, type TeamInvites } from "../protocol/teamClient";
 import { roleCanManage, type Role } from "../protocol/types";
 
@@ -16,7 +16,14 @@ export function TeamInvitations({ api, serverUrl, role, revision }: {
   const [hours, setHours] = useState(168);
   const [uses, setUses] = useState(1);
   const [approve, setApprove] = useState(true);
-  const [fresh, setFresh] = useState<{ invite: string; link: string; pair: string | null } | null>(null);
+  const [fresh, setFresh] = useState<{
+    invite: string;
+    code: string;
+    link: string;
+    lanLinks: string[];
+    isLanSubstituted: boolean;
+    pair: string | null;
+  } | null>(null);
   const [pairCopied, setPairCopied] = useState(false);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -37,17 +44,30 @@ export function TeamInvitations({ api, serverUrl, role, revision }: {
     catch (err) { setError(err instanceof Error ? err.message : "操作失败"); }
     finally { setBusy(false); }
   }
+  function buildInviteLink(baseUrl: string, code: string): string {
+    const link = new URL(baseUrl);
+    link.search = "";
+    link.hash = new URLSearchParams({ join: code }).toString();
+    return link.href;
+  }
   function issue(event: FormEvent) {
     event.preventDefault();
     void change(async () => {
       const item = await api.issueInvite({ role: issueRole, expires_in_hours: hours, max_uses: uses, requires_approval: approve });
-      const link = new URL(serverUrl);
-      link.search = "";
-      link.hash = new URLSearchParams({ join: item.code }).toString();
+      const resolved = await resolveShareableServerUrl(serverUrl);
+      const link = buildInviteLink(resolved.url, item.code);
+      const lanLinks = resolved.lanUrls.map(base => buildInviteLink(base, item.code));
       // Through a gateway the server has no address of its own to link to: hand out its
       // connection code with the invite inside instead.
       const pair = await api.connectCode().then(r => withInvite(r.code, item.code)).catch(() => null);
-      setFresh({ invite: item.invite.id, link: link.href, pair });
+      setFresh({
+        invite: item.invite.id,
+        code: item.code,
+        link,
+        lanLinks,
+        isLanSubstituted: resolved.isLanSubstituted,
+        pair,
+      });
       setCopied(false);
       setPairCopied(false);
     });
@@ -68,19 +88,36 @@ export function TeamInvitations({ api, serverUrl, role, revision }: {
         <button className="btn btn-primary" disabled={busy}><Link2 size={15} />生成邀请链接</button>
       </form>
       {fresh && <div className="team-invite-link">
-        <label>新邀请链接<input aria-label="新邀请链接" className="input input-mono" readOnly value={fresh.link} onFocus={e => e.target.select()} /></label>
+        <label>{fresh.isLanSubstituted ? "新邀请链接（局域网地址）" : "新邀请链接"}<input aria-label="新邀请链接" className="input input-mono" readOnly value={fresh.link} onFocus={e => e.target.select()} /></label>
         <button className="btn btn-sm" onClick={async () => {
-          try { await navigator.clipboard.writeText(fresh.link); setCopied(true); }
-          catch { setError("浏览器无法访问剪贴板，请选中链接后复制。"); }
+          if (await copyTextToClipboard(fresh.link)) { setCopied(true); }
+          else { setError("浏览器无法访问剪贴板，请选中链接后复制。"); }
         }}>{copied ? <Check size={14} /> : <Copy size={14} />}{copied ? "已复制" : "复制链接"}</button>
+        {fresh.lanLinks.length > 1 && <div className="team-actions">
+          {fresh.lanLinks.map(candidate => {
+            const label = candidate.replace(/^https?:\/\//i, "").split("#")[0];
+            return <button
+              key={candidate}
+              type="button"
+              className={`btn btn-sm${fresh.link === candidate ? " btn-primary" : ""}`}
+              onClick={() => { setFresh(prev => prev ? { ...prev, link: candidate } : prev); setCopied(false); }}
+            >{label}</button>;
+          })}
+        </div>}
         {fresh.pair && <>
           <label>连接码邀请（经网关，在桌面端粘贴）<input aria-label="连接码邀请" id="invite-pair-code" className="input input-mono" readOnly value={fresh.pair} onFocus={e => e.target.select()} /></label>
           <button className="btn btn-sm" onClick={async () => {
-            try { await navigator.clipboard.writeText(fresh.pair ?? ""); setPairCopied(true); }
-            catch { setError("浏览器无法访问剪贴板，请选中连接码后复制。"); }
+            if (await copyTextToClipboard(fresh.pair ?? "")) { setPairCopied(true); }
+            else { setError("浏览器无法访问剪贴板，请选中连接码后复制。"); }
           }}>{pairCopied ? <Check size={14} /> : <Copy size={14} />}{pairCopied ? "已复制" : "复制连接码"}</button>
         </>}
-        <small>离开此页后，完整链接将不再显示。</small>
+        <small>
+          {fresh.isLanSubstituted
+            ? "已自动替换为当前局域网地址，同网段手机和电脑可直接打开。离开此页后，完整链接将不再显示。"
+            : /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(fresh.link) && !fresh.pair
+              ? "当前链接为本机回环地址，其他设备无法直接访问；如需跨设备邀请请开启局域网共享或配置网关。离开此页后，完整链接将不再显示。"
+              : "离开此页后，完整链接将不再显示。"}
+        </small>
       </div>}
     </section>
     <section>

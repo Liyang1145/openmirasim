@@ -55,6 +55,41 @@ export type FileCategory = "all" | "image" | "text" | "other";
 
 type RequestFn = <T>(path: string, init?: RequestInit) => Promise<T>;
 
+interface AndroidDownloadBridge {
+  downloadFile?: (
+    requestId: string,
+    url: string,
+    authHeader: string,
+    filename: string,
+    mimeType: string
+  ) => void;
+}
+
+interface OmDownloadWindow {
+  OmDevice?: AndroidDownloadBridge;
+  __omDownloadComplete?: (requestId: string, ok: boolean, detail: string) => void;
+}
+
+const pendingNativeDownloads = new Map<
+  string,
+  { resolve: (savedPath: string) => void; reject: (err: Error) => void }
+>();
+let nativeDownloadCounter = 0;
+
+function ensureNativeDownloadCallback(win: OmDownloadWindow): void {
+  if (win.__omDownloadComplete) return;
+  win.__omDownloadComplete = (requestId: string, ok: boolean, detail: string) => {
+    const entry = pendingNativeDownloads.get(requestId);
+    if (!entry) return;
+    pendingNativeDownloads.delete(requestId);
+    if (ok) {
+      entry.resolve(detail || "Download");
+    } else {
+      entry.reject(new Error(detail || "下载失败"));
+    }
+  };
+}
+
 const SAFE_IMAGE_MIMES = new Set([
   "image/png",
   "image/jpeg",
@@ -384,11 +419,72 @@ export class FilesClient {
   }
 
   /**
-   * Downloads a file via authenticated `fetch` -> `Blob` -> programmatic anchor,
-   * ensuring the Bearer token never leaks into URL query strings.
+   * Downloads a file via Android's native `OmDevice.downloadFile` streaming bridge when
+   * inside the Android APK shell (`MediaStore.Downloads`), or via authenticated
+   * `fetch` -> `Blob` -> programmatic anchor on browsers & desktops, ensuring the Bearer
+   * token never leaks into URL query strings.
    */
-  async downloadFile(id: string, filename: string, signal?: AbortSignal): Promise<void> {
+  async downloadFile(
+    id: string,
+    filename: string,
+    signal?: AbortSignal,
+    mimeType?: string
+  ): Promise<string | void> {
     const url = buildDownloadUrl(this.serverUrl, id, false);
+    const win =
+      typeof window !== "undefined" ? (window as unknown as OmDownloadWindow) : null;
+    if (win?.OmDevice && typeof win.OmDevice.downloadFile === "function") {
+      if (signal?.aborted) {
+        throw new DOMException("下载已取消", "AbortError");
+      }
+      ensureNativeDownloadCallback(win);
+      nativeDownloadCounter += 1;
+      const requestId = `dl_${Date.now()}_${nativeDownloadCounter}`;
+      return new Promise<string>((resolve, reject) => {
+        const timeoutId = setTimeout(() => {
+          if (pendingNativeDownloads.delete(requestId)) {
+            signal?.removeEventListener("abort", onAbort);
+            reject(new Error("下载超时，请检查网络连接后重试"));
+          }
+        }, 120_000);
+        const onAbort = () => {
+          if (pendingNativeDownloads.delete(requestId)) {
+            clearTimeout(timeoutId);
+            reject(new DOMException("下载已取消", "AbortError"));
+          }
+        };
+        if (signal) {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        pendingNativeDownloads.set(requestId, {
+          resolve: (savedPath) => {
+            clearTimeout(timeoutId);
+            signal?.removeEventListener("abort", onAbort);
+            resolve(savedPath);
+          },
+          reject: (err) => {
+            clearTimeout(timeoutId);
+            signal?.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        });
+        try {
+          win.OmDevice!.downloadFile!(
+            requestId,
+            url,
+            `Bearer ${this.token}`,
+            filename || "download",
+            mimeType || "application/octet-stream"
+          );
+        } catch (err) {
+          pendingNativeDownloads.delete(requestId);
+          clearTimeout(timeoutId);
+          signal?.removeEventListener("abort", onAbort);
+          reject(err instanceof Error ? err : new Error("触发原生下载失败"));
+        }
+      });
+    }
+
     const res = await fetch(url, {
       method: "GET",
       headers: { Authorization: `Bearer ${this.token}` },

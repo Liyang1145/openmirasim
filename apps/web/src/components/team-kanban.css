@@ -748,19 +748,22 @@
 
   .kanban-filter-groups {
     width: 100%;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    padding-bottom: 2px;
-    scrollbar-width: none;
-  }
-
-  .kanban-filter-groups::-webkit-scrollbar {
-    display: none;
+    overflow-x: visible;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-bottom: 0;
   }
 
   .kanban-chip-group {
     flex-wrap: nowrap;
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .kanban-chip-group::-webkit-scrollbar {
+    display: none;
   }
 
   .kanban-filter-chip {

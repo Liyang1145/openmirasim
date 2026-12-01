@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""After `tauri android init`: allow cleartext HTTP to loopback only and normalize AndroidManifest.
+"""After `tauri android init`: configure network security and normalize AndroidManifest.
 
-The app reaches servers over HTTPS, or through the gateway tunnel's local port on
-127.0.0.1 (end-to-end encrypted inside). Nothing else may go out in cleartext.
+Allows cleartext HTTP so Android clients can reach LAN Desktop Server Mode
+(`http://192.168.x.x:4939`, `http://10.x.x.x:4939`, `http://172.16-31.x.x:4939`),
+Android emulator host (`http://10.0.2.2:4939`), self-hosted servers, and loopback
+gateway tunnels (`http://127.0.0.1:<port>`). Android's `network_security_config.xml`
+does not support RFC1918 IP CIDR ranges in `<domain-config>`, so base cleartext is
+enabled while the UI surfaces a security hint when connecting over non-LAN `http://`.
+
 Also ensures `allowBackup="false"` and `<activity android:windowSoftInputMode="adjustResize">`
 so `WindowInsetsCompat.Type.ime()` and `WindowInsetsAnimationCompat` fire reliably on API 28-35+.
 """
@@ -16,12 +21,11 @@ xml_dir.mkdir(parents=True, exist_ok=True)
 (xml_dir / "network_security_config.xml").write_text(
     """<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">tauri.localhost</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
 </network-security-config>
 """,
     encoding="utf-8",

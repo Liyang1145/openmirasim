@@ -1,9 +1,12 @@
 package __PACKAGE__
 
+import android.content.ContentValues
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.RoundedCorner
 import android.view.View
 import android.view.WindowManager
@@ -17,6 +20,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import org.json.JSONObject
 
@@ -230,6 +237,186 @@ class MainActivity : TauriActivity() {
     fun setSystemBarAppearance(lightBars: Boolean) {
       setSystemBars(lightBars)
     }
+
+    /**
+     * Streams an authenticated file download directly into Android's Downloads folder
+     * (`MediaStore.Downloads` on API 29+, app-scoped Downloads on API 28), avoiding
+     * Android WebView's inability to save `blob:` `<a download>` links and keeping large
+     * files off the JS heap.
+     */
+    @JavascriptInterface
+    fun downloadFile(
+      requestId: String,
+      url: String,
+      authHeader: String,
+      filename: String,
+      mimeType: String,
+    ) {
+      val safeReqId = requestId.trim()
+      if (!SAFE_REQ_ID_RE.matches(safeReqId)) return
+      val trimmedUrl = url.trim()
+      val safeName = sanitizeDownloadFilename(filename)
+      val safeMime = mimeType.trim().ifEmpty { "application/octet-stream" }
+
+      Thread {
+        var conn: HttpURLConnection? = null
+        try {
+          val parsed = URL(trimmedUrl)
+          if (parsed.protocol != "http" && parsed.protocol != "https") {
+            throw IllegalArgumentException("unsupported download URL protocol")
+          }
+          conn = (parsed.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            instanceFollowRedirects = false
+            if (authHeader.isNotBlank()) {
+              setRequestProperty("Authorization", authHeader)
+            }
+          }
+          val status = conn.responseCode
+          if (status !in 200..299) {
+            throw IllegalStateException("HTTP $status")
+          }
+          val announcedLen = conn.contentLengthLong
+          if (announcedLen > MAX_DOWNLOAD_BYTES) {
+            throw IllegalStateException("文件体积超过客户端下载上限 (100 MiB)")
+          }
+          val serverMime = conn.contentType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it.isNotEmpty() }
+          val effectiveMime = when {
+            serverMime != null && serverMime != "application/octet-stream" -> serverMime
+            safeMime.isNotEmpty() -> safeMime
+            else -> "application/octet-stream"
+          }
+
+          val savedLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+              put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+              put(MediaStore.Downloads.MIME_TYPE, effectiveMime)
+              put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+              put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = applicationContext.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+              ?: throw IllegalStateException("无法创建下载目标文件")
+            try {
+              resolver.openOutputStream(uri)?.use { out ->
+                conn.inputStream.use { input ->
+                  copyWithSizeLimit(input, out, MAX_DOWNLOAD_BYTES)
+                }
+              } ?: throw IllegalStateException("无法写入下载目标文件")
+              val doneValues = ContentValues().apply {
+                put(MediaStore.Downloads.IS_PENDING, 0)
+              }
+              resolver.update(uri, doneValues, null, null)
+              val resolvedName = resolver.query(
+                uri,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                null,
+                null,
+                null,
+              )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+              } ?: safeName
+              "Download/$resolvedName"
+            } catch (err: Throwable) {
+              try {
+                resolver.delete(uri, null, null)
+              } catch (_: Throwable) {}
+              throw err
+            }
+          } else {
+            val dir = applicationContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+              ?: applicationContext.filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = uniqueFile(dir, safeName)
+            try {
+              FileOutputStream(outFile).use { out ->
+                conn.inputStream.use { input ->
+                  copyWithSizeLimit(input, out, MAX_DOWNLOAD_BYTES)
+                }
+              }
+              outFile.absolutePath
+            } catch (err: Throwable) {
+              outFile.delete()
+              throw err
+            }
+          }
+
+          notifyDownloadResult(safeReqId, true, savedLabel)
+        } catch (err: Throwable) {
+          val msg = err.message?.take(240) ?: "下载失败"
+          notifyDownloadResult(safeReqId, false, msg)
+        } finally {
+          conn?.disconnect()
+        }
+      }.start()
+    }
+  }
+
+  private fun copyWithSizeLimit(
+    input: java.io.InputStream,
+    output: java.io.OutputStream,
+    maxBytes: Long,
+  ) {
+    val buf = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+      val n = input.read(buf)
+      if (n < 0) break
+      if (n > 0) {
+        total += n
+        if (total > maxBytes) {
+          throw IllegalStateException("文件体积超过客户端下载上限 (100 MiB)")
+        }
+        output.write(buf, 0, n)
+      }
+    }
+    output.flush()
+  }
+
+  private fun sanitizeDownloadFilename(raw: String): String {
+    val leaf = raw.replace('\\', '/').substringAfterLast('/')
+    val cleaned = buildString(leaf.length) {
+      for (ch in leaf) {
+        if (ch.code >= 0x20 && ch != '/' && ch != '\\' && ch != ':' && ch != '*' &&
+          ch != '?' && ch != '"' && ch != '<' && ch != '>' && ch != '|'
+        ) {
+          append(ch)
+        }
+      }
+    }.trim().trimStart('.').trimEnd('.')
+    return cleaned.take(160).ifEmpty { "download.bin" }
+  }
+
+  private fun uniqueFile(dir: File, name: String): File {
+    var candidate = File(dir, name)
+    if (!candidate.exists()) return candidate
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    for (i in 1..999) {
+      candidate = File(dir, "$stem ($i)$ext")
+      if (!candidate.exists()) return candidate
+    }
+    return File(dir, "${System.currentTimeMillis()}-$name")
+  }
+
+  private fun notifyDownloadResult(requestId: String, ok: Boolean, detail: String) {
+    val wv = webViewRef ?: return
+    val idQuoted = JSONObject.quote(requestId)
+    val detailQuoted = JSONObject.quote(detail)
+    val okLiteral = if (ok) "true" else "false"
+    wv.post {
+      wv.evaluateJavascript(
+        "if(window.__omDownloadComplete){window.__omDownloadComplete($idQuoted,$okLiteral,$detailQuoted);}",
+        null,
+      )
+    }
   }
 
   private fun applySystemBarAppearance(lightBars: Boolean) {
@@ -367,5 +554,7 @@ class MainActivity : TauriActivity() {
   companion object {
     private val BG_DARK = Color.rgb(0x11, 0x16, 0x26)
     private val BG_LIGHT = Color.rgb(0xE8, 0xEE, 0xF7)
+    private val SAFE_REQ_ID_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+    private const val MAX_DOWNLOAD_BYTES = 100L * 1024 * 1024
   }
 }

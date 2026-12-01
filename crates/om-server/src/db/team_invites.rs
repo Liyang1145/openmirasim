@@ -1,6 +1,7 @@
 //! Team admission. A request occupies a member seat only when its owner claims it.
 
 use super::members::{authorize_in, get_member_in, insert_member, insert_token};
+use super::team::bump_space;
 use super::{Authorize, Db, audit, enum_str, parse_enum, storage};
 use crate::auth::{generate_secret, hash_secret};
 use om_core::auth::{Action, IssuedToken, MAX_MEMBERS_PER_SPACE, Principal, Role, TOKEN_PREFIX};
@@ -233,6 +234,7 @@ impl Db {
             audit::insert(&tx, Some(&p.member_id), "team_invite.created", &invite.id,
                 &serde_json::json!({"role": invite.role, "requires_approval": invite.requires_approval,
                                    "max_uses": max_uses, "expires_at": invite.expires_at}))?;
+            bump_space(&tx, &p.space_id)?;
             tx.commit().map_err(storage)?;
             Ok(IssuedTeamInvite { invite, code })
         }).await
@@ -268,6 +270,7 @@ impl Db {
                     &id,
                     &serde_json::json!({}),
                 )?;
+                bump_space(&tx, &p.space_id)?;
             }
             tx.commit().map_err(storage)
         })
@@ -329,6 +332,7 @@ impl Db {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![id, invite_id, claim_hash, name, enum_str(&status), now_ms()],
             ).map_err(storage)?;
+            bump_space(&tx, &stored.space)?;
             tx.commit().map_err(storage)?;
             Ok(TeamJoinReceipt { id, status })
         }).await
@@ -363,6 +367,7 @@ impl Db {
             request.status = status;
             audit::insert(&tx, Some(&p.member_id), "team_join.decided", &id,
                 &serde_json::json!({"status": status, "invite_id": request.invite_id}))?;
+            bump_space(&tx, &p.space_id)?;
             tx.commit().map_err(storage)?;
             Ok(request)
         }).await
@@ -455,6 +460,7 @@ impl Db {
                 &serde_json::json!({"invite_id": request.invite_id, "request_id": request.id,
                                    "role": request.role, "token_id": token.id}),
             )?;
+            bump_space(&tx, &invite.space)?;
             tx.commit().map_err(storage)?;
             Ok(TeamJoinClaim::Joined {
                 issued: IssuedToken { token, secret },

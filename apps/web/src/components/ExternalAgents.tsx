@@ -1,5 +1,6 @@
 import { Cable, Check, Copy, KeyRound, Link2, RefreshCw, X } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { copyTextToClipboard, resolveShareableServerUrl } from "../desktop/tauriBridge";
 import type { AgentShare } from "../generated/AgentShare";
 import type { CreateAgentShare } from "../generated/CreateAgentShare";
 import type { IssuedAgentShare } from "../generated/IssuedAgentShare";
@@ -28,6 +29,15 @@ export function ExternalAgents({
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [shareServerUrl, setShareServerUrl] = useState(serverUrl);
+  useEffect(() => {
+    let active = true;
+    setShareServerUrl(serverUrl);
+    void resolveShareableServerUrl(serverUrl).then(resolved => {
+      if (active) setShareServerUrl(resolved.url);
+    });
+    return () => { active = false; };
+  }, [serverUrl]);
   const imported = harnesses.filter(agent => agent.source === "external_acp");
   const shareableAssistants = assistants.filter(assistant =>
     harnesses.some(harness => harness.id === assistant.harness_id && !harness.capabilities.remote_screen));
@@ -90,7 +100,7 @@ export function ExternalAgents({
 
   const editorConfig = issued && JSON.stringify({
     command: "om-cli",
-    args: ["acp", "--server", serverUrl],
+    args: ["acp", "--server", shareServerUrl],
     env: { OM_AGENT_SHARE_TOKEN: issued.secret },
   }, null, 2);
 
@@ -133,8 +143,8 @@ export function ExternalAgents({
           <textarea className="input input-mono" id="acp-share-config" rows={8} value={editorConfig} readOnly onFocus={e => e.currentTarget.select()} />
           <div className="team-actions">
             <button className="btn btn-sm" onClick={async () => {
-              try { await navigator.clipboard.writeText(editorConfig); setCopied(true); }
-              catch { setError("浏览器无法访问剪贴板，可以选中配置后复制。"); }
+              if (await copyTextToClipboard(editorConfig)) { setCopied(true); }
+              else { setError("浏览器无法访问剪贴板，可以选中配置后复制。"); }
             }}>{copied ? <Check size={14} /> : <Copy size={14} />}{copied ? "已复制" : "复制配置"}</button>
             <button className="btn btn-sm btn-ghost" onClick={() => setIssued(null)}><X size={14} />关闭凭据</button>
           </div>

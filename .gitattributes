@@ -1,0 +1,2 @@
+# Keep POSIX/bash shell scripts pure LF even on Windows checkouts (core.autocrlf=true)
+*.sh text eol=lf

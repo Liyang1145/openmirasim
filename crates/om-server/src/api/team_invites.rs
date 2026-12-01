@@ -44,6 +44,7 @@ async fn create(
         .db()
         .create_team_invite(p, create)
         .await?;
+    gw.team.notify();
     Ok((StatusCode::CREATED, Json(issued)))
 }
 
@@ -54,6 +55,7 @@ async fn revoke(
 ) -> ApiResult<StatusCode> {
     gw.auth.require(&p, Action::ManageMembers)?;
     gw.app.orchestrator.db().revoke_team_invite(p, id).await?;
+    gw.team.notify();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -64,31 +66,37 @@ async fn decide(
     Json(decision): Json<DecideTeamJoin>,
 ) -> ApiResult<Json<TeamJoinRequest>> {
     gw.auth.require(&p, Action::ManageMembers)?;
-    Ok(Json(
-        gw.app
-            .orchestrator
-            .db()
-            .decide_team_join(p, id, decision.approve)
-            .await?,
-    ))
+    let req = gw
+        .app
+        .orchestrator
+        .db()
+        .decide_team_join(p, id, decision.approve)
+        .await?;
+    gw.team.notify();
+    Ok(Json(req))
 }
 
 async fn join(
     State(gw): State<GatewayState>,
     Json(submission): Json<SubmitTeamJoin>,
 ) -> ApiResult<Json<TeamJoinReceipt>> {
-    Ok(Json(
-        gw.app
-            .orchestrator
-            .db()
-            .submit_team_join(submission)
-            .await?,
-    ))
+    let receipt = gw
+        .app
+        .orchestrator
+        .db()
+        .submit_team_join(submission)
+        .await?;
+    gw.team.notify();
+    Ok(Json(receipt))
 }
 
 async fn claim(
     State(gw): State<GatewayState>,
     Json(claim): Json<ClaimTeamJoin>,
 ) -> ApiResult<Json<TeamJoinClaim>> {
-    Ok(Json(gw.app.orchestrator.db().claim_team_join(claim).await?))
+    let outcome = gw.app.orchestrator.db().claim_team_join(claim).await?;
+    if matches!(outcome, TeamJoinClaim::Joined { .. }) {
+        gw.team.notify();
+    }
+    Ok(Json(outcome))
 }

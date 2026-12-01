@@ -23,6 +23,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import { useAndroidBackStack } from "../desktop/device";
 import {
   BOARD_COLUMNS,
   BOARD_PRIORITIES,
@@ -610,6 +611,22 @@ export function TeamKanban({
     | { mode: "edit"; card: BoardCard }
     | null
   >(null);
+
+  useAndroidBackStack(() => {
+    if (modal) {
+      if (!busy) setModal(null);
+      return true;
+    }
+    if (delegatePickerCardId) {
+      setDelegatePickerCardId(null);
+      return true;
+    }
+    if (quickAddColumn) {
+      setQuickAddColumn(null);
+      return true;
+    }
+    return false;
+  });
 
   // Drag-and-drop state
   const [draggingId, setDraggingId] = useState<string | null>(null);

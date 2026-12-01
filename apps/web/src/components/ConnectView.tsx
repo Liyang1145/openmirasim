@@ -19,6 +19,7 @@ import {
   getLocalServerConfig,
   getLocalServerLanUrls,
   isConnectCode,
+  isPublicCleartextHttpUrl,
   isTauriDesktop,
   isTauriMobile,
   splitConnectCode,
@@ -488,6 +489,14 @@ export function ConnectView({
               placeholder="http://127.0.0.1:4939 或 omc1.…"
               required
             />
+            {isPublicCleartextHttpUrl(serverUrl) && (
+              <div className="keychain-hint" role="note" style={{ color: "var(--amber-text)" }}>
+                <AlertCircle size={11} style={{ flexShrink: 0 }} />
+                <span>
+                  检测到公网明文 HTTP 地址：建议生产环境改用 HTTPS 或 omc1. 加密连接码（局域网访问可忽略）
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="field">

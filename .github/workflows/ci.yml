@@ -150,3 +150,189 @@ jobs:
 
       - name: Test (Tauri)
         run: cargo test --manifest-path apps/tauri/src-tauri/Cargo.toml
+
+  systemd-installer:
+    name: Linux systemd Installer (Ubuntu 24.04)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bubblewrap and lift runner AppArmor userns restriction
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Lint installer script (executable bit, LF line endings, bash -n)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x scripts/install-systemd.sh
+          if [ "$(tr -cd '\r' < scripts/install-systemd.sh | wc -c)" -ne 0 ]; then
+            echo "::error::scripts/install-systemd.sh contains CR (\r) bytes; expected pure LF"
+            exit 1
+          fi
+          bash -n scripts/install-systemd.sh
+
+      - name: Dry-run smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/install-systemd.sh \
+            --from-source \
+            --with-gateway \
+            --with-gui-bridge \
+            --dry-run
+
+      - name: Verify real install, systemd units, permissions, incremental upgrade, status, and purge
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d /tmp/om-systemd-ci.XXXXXX)"
+          chmod 0755 "$WORK"
+          trap 'sudo rm -rf "$WORK"' EXIT
+
+          BUNDLE="$WORK/bundle"
+          mkdir -p "$BUNDLE/bin" "$BUNDLE/web"
+          for bin in om-server om-cli om-gui-bridge; do
+            printf '#!/usr/bin/env bash\necho "%s stub"\n' "$bin" > "$BUNDLE/bin/$bin"
+            chmod 0755 "$BUNDLE/bin/$bin"
+          done
+
+          STUB_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          STUB_DIGEST="$(printf '%s' "$STUB_SECRET" | sha256sum | awk '{print $1}')"
+          printf '#!/usr/bin/env bash\nif [ "${1:-}" = "new-secret" ]; then\n  echo "secret: %s"\n  echo "digest: %s"\n  exit 0\nfi\necho "om-gateway stub"\n' \
+            "$STUB_SECRET" "$STUB_DIGEST" > "$BUNDLE/bin/om-gateway"
+          chmod 0755 "$BUNDLE/bin/om-gateway"
+          printf '<!doctype html><html><body>OpenMirasim</body></html>\n' > "$BUNDLE/web/index.html"
+
+          PREFIX="$WORK/opt"
+          CONFIG_DIR="$WORK/etc"
+          DATA_DIR="$WORK/var"
+          # Intentionally non-existent nested unit-dir to verify write_managed_file creates parent dirs
+          UNIT_DIR="$WORK/custom/systemd/units"
+          BIN_LINK_DIR="$WORK/bin"
+
+          INSTALL_LOG="$WORK/install.log"
+          sudo bash scripts/install-systemd.sh \
+            --from-dir "$BUNDLE" \
+            --prefix "$PREFIX" \
+            --config-dir "$CONFIG_DIR" \
+            --data-dir "$DATA_DIR" \
+            --unit-dir "$UNIT_DIR" \
+            --bin-link-dir "$BIN_LINK_DIR" \
+            --with-gateway \
+            --with-gui-bridge \
+            --no-start 2>&1 | tee "$INSTALL_LOG"
+
+          # 1. bwrap probe must pass as the service user on Ubuntu 24.04
+          grep -Fq "bubblewrap (bwrap) sandbox probe passed as 'openmirasim'." "$INSTALL_LOG"
+
+          # 2. All three unit files must exist and pass systemd-analyze verification
+          for unit in openmirasim-server.service openmirasim-gateway.service openmirasim-gui-bridge.service; do
+            test -f "$UNIT_DIR/$unit"
+          done
+          sudo systemd-analyze verify --recursive-errors=no \
+            "$UNIT_DIR/openmirasim-server.service" \
+            "$UNIT_DIR/openmirasim-gateway.service" \
+            "$UNIT_DIR/openmirasim-gui-bridge.service"
+
+          # 3. Verify critical unit directives (bwrap-safe server unit & SIGTERM across all units)
+          for forbidden in ProtectKernelTunables=yes ProtectKernelModules=yes PrivateTmp=yes NoNewPrivileges=yes; do
+            if grep -v '^[[:space:]]*#' "$UNIT_DIR/openmirasim-server.service" | grep -F "$forbidden" >/dev/null; then
+              echo "::error::openmirasim-server.service must not contain active $forbidden"
+              exit 1
+            fi
+          done
+          grep -Fq "KillSignal=SIGTERM" "$UNIT_DIR/openmirasim-server.service"
+          grep -Fq "KillSignal=SIGTERM" "$UNIT_DIR/openmirasim-gateway.service"
+          grep -Fq "KillSignal=SIGTERM" "$UNIT_DIR/openmirasim-gui-bridge.service"
+          if grep -v '^[[:space:]]*#' "$UNIT_DIR/openmirasim-gateway.service" | grep -F "KillSignal=SIGINT" >/dev/null; then
+            echo "::error::openmirasim-gateway.service must not use KillSignal=SIGINT"
+            exit 1
+          fi
+
+          # 4. Verify installed symlinks, web assets, secret/config/data permissions, and cross-service wiring
+          for bin in om-server om-cli om-gateway om-gui-bridge; do
+            test -L "$BIN_LINK_DIR/$bin"
+          done
+          test -f "$PREFIX/web/index.html"
+          for f in server.env gateway.env gateway-host.secret gui-bridge.env; do
+            mode="$(sudo stat -c '%a' "$CONFIG_DIR/$f")"
+            if [ "$mode" != "640" ]; then
+              echo "::error::Expected mode 640 on $CONFIG_DIR/$f, got $mode"
+              exit 1
+            fi
+          done
+          data_mode="$(sudo stat -c '%a' "$DATA_DIR")"
+          if [ "$data_mode" != "700" ]; then
+            echo "::error::Expected mode 700 on $DATA_DIR, got $data_mode"
+            exit 1
+          fi
+          sudo grep -Fq "OM_GATEWAY_HOST_SECRETS=\"${STUB_DIGEST}\"" "$CONFIG_DIR/gateway.env"
+          actual_secret="$(sudo cat "$CONFIG_DIR/gateway-host.secret" | tr -d '\r\n')"
+          if [ "$actual_secret" != "$STUB_SECRET" ]; then
+            echo "::error::Unexpected gateway-host.secret content"
+            exit 1
+          fi
+          server_gui_tok="$(sudo grep -E '^OM_GUI_BRIDGE_TOKEN=' "$CONFIG_DIR/server.env")"
+          bridge_gui_tok="$(sudo grep -E '^OM_GUI_BRIDGE_TOKEN=' "$CONFIG_DIR/gui-bridge.env")"
+          if [ -z "$server_gui_tok" ] || [ "$server_gui_tok" != "$bridge_gui_tok" ]; then
+            echo "::error::OM_GUI_BRIDGE_TOKEN mismatch between server.env and gui-bridge.env"
+            exit 1
+          fi
+
+          # 5. Re-run with --allow-direct-sandbox: preserve custom server.env entries & test both
+          #    in-place replacement (OM_ALLOW_DIRECT_SANDBOX=0 -> 1) and append (OM_ALLOW_DIRECT_SANDBOX_LAN=1)
+          printf 'ANTHROPIC_API_KEY="sk-ci-custom-entry"\nOM_ALLOW_DIRECT_SANDBOX=0\n' | sudo tee -a "$CONFIG_DIR/server.env" >/dev/null
+          sudo bash scripts/install-systemd.sh \
+            --from-dir "$BUNDLE" \
+            --prefix "$PREFIX" \
+            --config-dir "$CONFIG_DIR" \
+            --data-dir "$DATA_DIR" \
+            --unit-dir "$UNIT_DIR" \
+            --bin-link-dir "$BIN_LINK_DIR" \
+            --allow-direct-sandbox \
+            --no-start
+
+          sudo grep -Fq 'ANTHROPIC_API_KEY="sk-ci-custom-entry"' "$CONFIG_DIR/server.env"
+          sudo grep -Fq 'OM_ALLOW_DIRECT_SANDBOX=1' "$CONFIG_DIR/server.env"
+          if sudo grep -Fq 'OM_ALLOW_DIRECT_SANDBOX=0' "$CONFIG_DIR/server.env"; then
+            echo "::error::Expected OM_ALLOW_DIRECT_SANDBOX=0 to be replaced in-place by upsert_env_var"
+            exit 1
+          fi
+          sudo grep -Fq 'OM_ALLOW_DIRECT_SANDBOX_LAN=1' "$CONFIG_DIR/server.env"
+          env_mode_after="$(sudo stat -c '%a' "$CONFIG_DIR/server.env")"
+          if [ "$env_mode_after" != "640" ]; then
+            echo "::error::Expected mode 640 on $CONFIG_DIR/server.env after upsert, got $env_mode_after"
+            exit 1
+          fi
+
+          # 6. Verify --status succeeds
+          sudo bash scripts/install-systemd.sh \
+            --prefix "$PREFIX" \
+            --config-dir "$CONFIG_DIR" \
+            --data-dir "$DATA_DIR" \
+            --unit-dir "$UNIT_DIR" \
+            --bin-link-dir "$BIN_LINK_DIR" \
+            --status
+
+          # 7. Verify --uninstall --purge --yes cleans all managed units, symlinks, and directories
+          sudo bash scripts/install-systemd.sh \
+            --prefix "$PREFIX" \
+            --config-dir "$CONFIG_DIR" \
+            --data-dir "$DATA_DIR" \
+            --unit-dir "$UNIT_DIR" \
+            --bin-link-dir "$BIN_LINK_DIR" \
+            --uninstall --purge --yes
+
+          for unit in openmirasim-server.service openmirasim-gateway.service openmirasim-gui-bridge.service; do
+            test ! -e "$UNIT_DIR/$unit"
+          done
+          for bin in om-server om-cli om-gateway om-gui-bridge; do
+            test ! -L "$BIN_LINK_DIR/$bin"
+            test ! -e "$BIN_LINK_DIR/$bin"
+          done
+          test ! -e "$PREFIX"
+          test ! -e "$CONFIG_DIR"
+          test ! -e "$DATA_DIR"

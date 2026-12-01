@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  FilesClient,
   buildDownloadUrl,
   buildUploadUrl,
   classifyFileCategory,
@@ -106,5 +107,67 @@ describe("filesClient utilities", () => {
     expect(formatRemainingExpiry(now + 25 * 60_000, now)).toBe("25 分钟后过期");
     expect(formatRemainingExpiry(now + 12 * 3_600_000, now)).toBe("12 小时后过期");
     expect(formatRemainingExpiry(now + 5 * 86_400_000, now)).toBe("5 天后过期");
+  });
+});
+
+describe("FilesClient native Android download bridge", () => {
+  const originalWindow = globalThis.window;
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = originalWindow;
+    }
+  });
+
+  it("streams download via window.OmDevice.downloadFile and resolves saved path", async () => {
+    const win: Record<string, unknown> = {};
+    const downloadFile = vi.fn(
+      (requestId: string, url: string, authHeader: string, filename: string, mimeType: string) => {
+        expect(url).toBe("http://192.168.1.5:4939/api/v1/team/files/f1/download");
+        expect(authHeader).toBe("Bearer omt_secret");
+        expect(filename).toBe("report.txt");
+        expect(mimeType).toBe("text/plain");
+        queueMicrotask(() => {
+          const cb = win.__omDownloadComplete as (id: string, ok: boolean, detail: string) => void;
+          cb(requestId, true, "Download/report.txt");
+        });
+      }
+    );
+    win.OmDevice = { downloadFile };
+    (globalThis as Record<string, unknown>).window = win;
+
+    const client = new FilesClient("http://192.168.1.5:4939/", "omt_secret", vi.fn());
+    const saved = await client.downloadFile("f1", "report.txt", undefined, "text/plain");
+    expect(saved).toBe("Download/report.txt");
+    expect(downloadFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with native error message when Android bridge reports failure", async () => {
+    const win: Record<string, unknown> = {};
+    win.OmDevice = {
+      downloadFile: (requestId: string) => {
+        queueMicrotask(() => {
+          const cb = win.__omDownloadComplete as (id: string, ok: boolean, detail: string) => void;
+          cb(requestId, false, "HTTP 403");
+        });
+      },
+    };
+    (globalThis as Record<string, unknown>).window = win;
+
+    const client = new FilesClient("http://192.168.1.5:4939", "omt_secret", vi.fn());
+    await expect(client.downloadFile("f2", "blocked.bin")).rejects.toThrow("HTTP 403");
+  });
+
+  it("rejects immediately when AbortSignal is already aborted", async () => {
+    const downloadFile = vi.fn();
+    (globalThis as Record<string, unknown>).window = { OmDevice: { downloadFile } };
+    const ac = new AbortController();
+    ac.abort();
+
+    const client = new FilesClient("http://192.168.1.5:4939", "omt_secret", vi.fn());
+    await expect(client.downloadFile("f3", "x.txt", ac.signal)).rejects.toThrow("下载已取消");
+    expect(downloadFile).not.toHaveBeenCalled();
   });
 });

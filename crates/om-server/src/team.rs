@@ -71,6 +71,14 @@ impl TeamService {
         Ok(())
     }
 
+    pub(crate) async fn touch_member(&self, space: &SpaceId, member: &MemberId) -> CoreResult<()> {
+        self.db()
+            .team_member_changed(space.clone(), member.clone())
+            .await?;
+        self.notify();
+        Ok(())
+    }
+
     /// The watch channel wakes callers, while SQLite limits the returned revision
     /// to the rooms they can see. Private activity does not advance other cursors.
     pub(crate) async fn changes(&self, p: &Principal, after: Option<u64>) -> CoreResult<u64> {

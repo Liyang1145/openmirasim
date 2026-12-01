@@ -43,6 +43,46 @@ bash scripts/setup-env.sh
 # bash scripts/setup-env.sh --android
 ```
 
+## Linux systemd 服务部署
+
+提供了一键安装与管理脚本 [`scripts/install-systemd.sh`](scripts/install-systemd.sh)，支持从发布包离线安装、从 GitHub Releases 自动下载并校验 SHA-256 安装，或从本地源码构建安装：
+
+```bash
+# 方式 A：从 Linux Release 压缩包一键安装（自动识别同目录 ./bin 与 ./web）
+tar -xzf openmirasim-vX.Y.Z-linux-x86_64.tar.gz
+cd openmirasim-vX.Y.Z-linux-x86_64
+sudo ./install-systemd.sh --bind 0.0.0.0:4939
+
+# 方式 B：在线一键拉取最新 Release 并安装为 systemd 服务
+curl -fsSL https://raw.githubusercontent.com/SQMY-dor/openmirasim/main/scripts/install-systemd.sh \
+  | sudo bash -s -- --bind 0.0.0.0:4939
+
+# 方式 C：从本地已编译的源码目录安装（target/release + apps/web/dist）
+sudo bash scripts/install-systemd.sh --from-source --bind 0.0.0.0:4939
+```
+
+常用运维与可选参数：
+
+```bash
+# 查看初始 Owner 设备令牌（首次启动自动写入，权限 0600）
+sudo cat /var/lib/openmirasim/bootstrap-owner.token
+
+# 查看服务状态与健康检查 / 编辑配置后重启
+sudo bash scripts/install-systemd.sh --status
+sudo $EDITOR /etc/openmirasim/server.env && sudo systemctl restart openmirasim-server
+sudo journalctl -u openmirasim-server -f
+
+# 可选同时安装加密中继网关（om-gateway）或外部 GUI 桥接（om-gui-bridge）
+sudo bash scripts/install-systemd.sh --with-gateway --with-gui-bridge
+
+# 若运行在不支持 bubblewrap 用户命名空间的容器/VPS 中，可显式追加：
+sudo bash scripts/install-systemd.sh --allow-direct-sandbox
+
+# 预览将生成的 unit 与配置（不改动系统）/ 卸载（默认保留配置与数据，加 --purge 彻底清理）
+bash scripts/install-systemd.sh --dry-run
+sudo bash scripts/install-systemd.sh --uninstall
+```
+
 ## 许可证
 
 本项目采用 [Apache License 2.0](LICENSE) 开源许可。

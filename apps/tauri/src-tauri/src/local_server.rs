@@ -313,13 +313,14 @@ pub fn client_url_and_port(bound_addr: &str) -> (String, u16) {
 }
 
 /// Discovers non-loopback local IPv4 addresses via zero-packet kernel UDP route lookups.
+/// Probes default-route targets first so the primary LAN NIC ranks ahead of virtual adapters.
 pub fn detect_lan_ipv4s() -> Vec<Ipv4Addr> {
     let probes = [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
         "192.168.0.1:80",
         "10.0.0.1:80",
         "172.16.0.1:80",
-        "8.8.8.8:80",
-        "1.1.1.1:80",
     ];
     let mut ips: Vec<Ipv4Addr> = Vec::new();
     for target in probes {

@@ -515,3 +515,120 @@ export async function openLocalDataDir(): Promise<void> {
     // ignore
   }
 }
+
+/**
+ * Returns `true` when `rawUrl` uses plain `http://` to a host outside loopback / RFC1918
+ * private LAN / Tailscale CGNAT / `.local` addresses (helpful for surfacing a non-blocking
+ * security hint without breaking LAN or self-hosted deployments).
+ */
+export function isPublicCleartextHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || isConnectCode(trimmed)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host.endsWith(".local") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".internal")
+  ) {
+    return false;
+  }
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 10 || a === 127) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // Tailscale / CGNAT
+    if (a === 169 && b === 254) return false; // Link-local
+  }
+  return true;
+}
+
+/**
+ * Copies text to the system clipboard, falling back to a hidden textarea + `execCommand("copy")`
+ * when running in a non-secure plain-HTTP LAN browser where `navigator.clipboard` is unavailable.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand copy on non-secure / restricted origins.
+    }
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return false;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return typeof document.execCommand === "function" && document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
+/**
+ * Resolves the shareable base URL for teammates (invite links, ACP configs).
+ * When the desktop shell hosts a local server in LAN mode, `client.serverUrl` is loopback
+ * (`http://127.0.0.1:<port>`); this substitutes the reachable LAN URL (`http://<LAN-IP>:<port>`)
+ * so links sent to phones or other laptops work immediately.
+ */
+export async function resolveShareableServerUrl(
+  serverUrl: string
+): Promise<{ url: string; lanUrls: string[]; isLanSubstituted: boolean }> {
+  if (!isTauriDesktop() || isTauriMobile()) {
+    return { url: serverUrl, lanUrls: [], isLanSubstituted: false };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(serverUrl);
+  } catch {
+    return { url: serverUrl, lanUrls: [], isLanSubstituted: false };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+    return { url: serverUrl, lanUrls: [], isLanSubstituted: false };
+  }
+  const info = await getLocalServerStatus();
+  if (
+    info &&
+    info.bindMode === "lan" &&
+    String(info.port) === (parsed.port || (parsed.protocol === "https:" ? "443" : "80"))
+  ) {
+    const liveLanUrls = await getLocalServerLanUrls(info.port).catch(() => []);
+    const lanUrls =
+      Array.isArray(liveLanUrls) && liveLanUrls.length > 0 ? liveLanUrls : info.lanUrls;
+    if (lanUrls.length > 0) {
+      return {
+        url: lanUrls[0],
+        lanUrls,
+        isLanSubstituted: true,
+      };
+    }
+  }
+  return { url: serverUrl, lanUrls: [], isLanSubstituted: false };
+}

@@ -31,6 +31,8 @@ import {
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { useAndroidBackStack } from "../desktop/device";
+import { copyTextToClipboard } from "../desktop/tauriBridge";
 import {
   MAX_INLINE_PREVIEW_BYTES,
   MAX_TRANSFER_FILE_BYTES,
@@ -462,6 +464,26 @@ export function QuickFileTransfer({
     setCopiedPreviewText(false);
   }, []);
 
+  useAndroidBackStack(() => {
+    if (preview) {
+      closePreview();
+      return true;
+    }
+    if (dropPickerFileId) {
+      setDropPickerFileId(null);
+      return true;
+    }
+    if (sharePickerFileId) {
+      setSharePickerFileId(null);
+      return true;
+    }
+    if (confirmDeleteId) {
+      setConfirmDeleteId(null);
+      return true;
+    }
+    return false;
+  });
+
   // Load preview blob when opening preview modal.
   const previewAbortRef = useRef<AbortController | null>(null);
   const openPreview = useCallback(
@@ -608,11 +630,21 @@ export function QuickFileTransfer({
     setDownloadingId(file.id);
     setError("");
     try {
-      await client.downloadFile(file.id, file.filename);
+      const savedPath = await client.downloadFile(
+        file.id,
+        file.filename,
+        undefined,
+        file.content_type
+      );
       setFiles((prev) =>
         prev.map((row) =>
           row.id === file.id ? { ...row, download_count: row.download_count + 1 } : row
         )
+      );
+      setNotice(
+        savedPath
+          ? `已保存到设备：${savedPath}`
+          : `已开始下载「${file.filename}」`
       );
     } catch (err) {
       setError(errorMessage(err, `下载「${file.filename}」失败`));
@@ -622,14 +654,11 @@ export function QuickFileTransfer({
   };
 
   const handleCopySha = async (file: TeamFileRecord) => {
-    try {
-      await navigator.clipboard.writeText(file.sha256);
+    if (await copyTextToClipboard(file.sha256)) {
       setCopiedShaId(file.id);
       window.setTimeout(() => {
         setCopiedShaId((curr) => (curr === file.id ? null : curr));
       }, 1800);
-    } catch {
-      // Clipboard API unavailable in non-secure context; ignore gracefully.
     }
   };
 
@@ -1263,13 +1292,11 @@ export function QuickFileTransfer({
                     className="qft-act-btn"
                     onClick={() => {
                       if (preview.text === null) return;
-                      void navigator.clipboard
-                        ?.writeText(preview.text)
-                        .then(() => {
-                          setCopiedPreviewText(true);
-                          window.setTimeout(() => setCopiedPreviewText(false), 1800);
-                        })
-                        .catch(() => {});
+                      void copyTextToClipboard(preview.text).then((ok) => {
+                        if (!ok) return;
+                        setCopiedPreviewText(true);
+                        window.setTimeout(() => setCopiedPreviewText(false), 1800);
+                      });
                     }}
                   >
                     {copiedPreviewText ? <Check size={14} /> : <Copy size={14} />}

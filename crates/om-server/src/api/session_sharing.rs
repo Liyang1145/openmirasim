@@ -25,6 +25,7 @@ async fn create(
     Json(body): Json<CreateTeamSession>,
 ) -> ApiResult<(StatusCode, Json<SessionSummary>)> {
     gw.auth.require(&p, Action::CreateSession)?;
+    let space = p.space_id.clone();
     let session = gw
         .app
         .orchestrator
@@ -38,6 +39,7 @@ async fn create(
             },
         )
         .await?;
+    gw.team.touch_space(&space).await?;
     Ok((StatusCode::CREATED, Json(session)))
 }
 
