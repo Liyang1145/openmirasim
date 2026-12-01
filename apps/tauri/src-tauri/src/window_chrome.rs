@@ -72,7 +72,13 @@ impl WindowChromeState {
 
     /// Updates whether closing the main window hides it to the system tray (desktop only).
     pub fn set_close_to_tray(&self, hide_to_tray: bool) {
-        let effective = cfg!(desktop) && hide_to_tray;
+        #[cfg(desktop)]
+        let effective = hide_to_tray;
+        #[cfg(mobile)]
+        let effective = {
+            let _ = hide_to_tray;
+            false
+        };
         self.close_to_tray.store(effective, Ordering::Relaxed);
     }
 

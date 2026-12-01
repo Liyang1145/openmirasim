@@ -167,7 +167,7 @@
     height: auto;
     min-height: 54px;
     flex-wrap: wrap;
-    padding-block: 6px;
+    padding-bottom: 6px;
   }
   .stage-header:has(#view-mode-split) .stage-header-right {
     flex: 1 1 auto;

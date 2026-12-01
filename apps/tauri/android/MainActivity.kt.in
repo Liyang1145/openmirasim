@@ -119,7 +119,9 @@ class MainActivity : TauriActivity() {
     // Smooth per-frame IME tracking (API 30+ native, API 28-29 compat) with zero native relayout jump.
     ViewCompat.setWindowInsetsAnimationCallback(
       webView,
-      object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+      object : WindowInsetsAnimationCompat.Callback(
+        WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE,
+      ) {
         override fun onPrepare(animation: WindowInsetsAnimationCompat) {
           if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
             imeAnimating = true

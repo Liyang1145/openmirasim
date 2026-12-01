@@ -303,9 +303,12 @@ dialog.branch-dialog::backdrop {
 
   /* 9. Compact stage & team sub-headers (zero double safe-area stacking) */
   .stage-header,
+  .stage-header:has(#view-mode-split),
   .team-header {
-    padding: calc(var(--mobile-content-top) - 4px) calc(12px + var(--sa-right-safe)) 6px
-      calc(12px + var(--sa-left-safe));
+    padding-top: calc(var(--mobile-content-top) - 4px);
+    padding-right: calc(12px + var(--sa-right-safe));
+    padding-bottom: 6px;
+    padding-left: calc(12px + var(--sa-left-safe));
     height: auto;
     min-height: 0;
     background: transparent;
@@ -507,10 +510,46 @@ dialog.branch-dialog::backdrop {
     display: none;
   }
 
-  .composer-send-btn,
-  .composer-stop-btn {
+  .composer-footer {
+    gap: 6px;
+  }
+
+  .composer-mode-pill {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+
+  .icon-btn.composer-plus-btn {
+    width: 36px;
     min-width: 36px;
     height: 36px;
+    min-height: 36px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .btn.composer-send-btn,
+  .btn.composer-stop-btn,
+  .composer-send-btn,
+  .composer-stop-btn {
+    position: relative;
+    width: 36px;
+    min-width: 36px;
+    height: 36px;
+    min-height: 36px;
+    padding: 0;
+    gap: 0;
+    border-radius: 50%;
+  }
+
+  .composer-send-btn span,
+  .composer-stop-btn span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
 
   /* ---------- 2.3 Bottom Sheet Modals & Open Native <dialog> ---------- */
