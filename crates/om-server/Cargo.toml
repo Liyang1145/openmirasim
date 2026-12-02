@@ -42,6 +42,7 @@ bytes.workspace = true
 regex = "1"
 tokio = { workspace = true, features = ["fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
