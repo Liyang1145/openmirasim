@@ -259,6 +259,116 @@ fn set_key(headers: &mut HeaderMap, kind: ProviderKind, value: HeaderValue) {
     };
 }
 
+fn bearer_header(token: &str) -> Option<HeaderValue> {
+    let mut v = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+    v.set_sensitive(true);
+    Some(v)
+}
+
+fn raw_key_header(key: &str) -> Option<HeaderValue> {
+    let mut v = HeaderValue::from_str(key).ok()?;
+    v.set_sensitive(true);
+    Some(v)
+}
+
+fn ensure_anthropic_beta_token(headers: &mut HeaderMap, token: &str) {
+    let existing: Vec<String> = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if existing.iter().any(|item| item.eq_ignore_ascii_case(token)) {
+        return;
+    }
+    let combined = if existing.is_empty() {
+        token.to_owned()
+    } else {
+        format!("{},{token}", existing.join(","))
+    };
+    if let Ok(val) = HeaderValue::from_str(&combined) {
+        headers.insert("anthropic-beta", val);
+    }
+}
+
+/// Injects the upstream auth and required protocol headers for one leased pool account.
+fn apply_account_headers(
+    headers: &mut HeaderMap,
+    provider_kind: ProviderKind,
+    account_kind: om_core::subscription_pool::PoolAccountKind,
+    secret: &pool::AccountSecret,
+) -> bool {
+    use om_core::subscription_pool::{PoolAccountKind, RelayAuthMode};
+
+    headers.remove("x-api-key");
+    headers.remove(header::AUTHORIZATION);
+
+    match account_kind {
+        PoolAccountKind::ApiKey => {
+            let Some(val) = key_header(provider_kind, &secret.api_key) else {
+                return false;
+            };
+            set_key(headers, provider_kind, val);
+            true
+        }
+        PoolAccountKind::ExternalRelay => match secret.auth_mode {
+            RelayAuthMode::Default => {
+                let Some(val) = key_header(provider_kind, &secret.api_key) else {
+                    return false;
+                };
+                set_key(headers, provider_kind, val);
+                true
+            }
+            RelayAuthMode::Bearer => {
+                let Some(val) = bearer_header(&secret.api_key) else {
+                    return false;
+                };
+                headers.insert(header::AUTHORIZATION, val);
+                true
+            }
+            RelayAuthMode::XApiKey => {
+                let Some(val) = raw_key_header(&secret.api_key) else {
+                    return false;
+                };
+                headers.insert("x-api-key", val);
+                true
+            }
+        },
+        PoolAccountKind::ClaudeOauth => {
+            let Some(val) = bearer_header(&secret.api_key) else {
+                return false;
+            };
+            headers.insert(header::AUTHORIZATION, val);
+            ensure_anthropic_beta_token(headers, "oauth-2025-04-20");
+            true
+        }
+        PoolAccountKind::CodexOauth => {
+            let Some(val) = bearer_header(&secret.api_key) else {
+                return false;
+            };
+            headers.insert(header::AUTHORIZATION, val);
+            if let Some(aid) = &secret.account_id
+                && let Ok(v) = HeaderValue::from_str(aid)
+            {
+                headers.insert("chatgpt-account-id", v);
+            }
+            if !headers.contains_key("openai-beta") {
+                headers.insert(
+                    "openai-beta",
+                    HeaderValue::from_static("responses=experimental"),
+                );
+            }
+            if !headers.contains_key("originator") {
+                headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
+            }
+            true
+        }
+    }
+}
+
 /// Parses an upstream (or relay) base URL: http(s), a host, no query, fragment or
 /// credentials; trailing slashes removed.
 fn parse_upstream_base(raw: &str) -> CoreResult<reqwest::Url> {
@@ -287,6 +397,16 @@ pub(super) fn validate_proxy_target_host(
     url: &reqwest::Url,
     allow_loopback: bool,
 ) -> CoreResult<()> {
+    validate_proxy_target_host_with_policy(url, allow_loopback, false)
+}
+
+/// Like [`validate_proxy_target_host`], with optional opt-in for loopback/RFC1918 LAN
+/// self-hosted relays (`allow_private`), while ALWAYS blocking link-local / cloud metadata.
+pub(super) fn validate_proxy_target_host_with_policy(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+    allow_private: bool,
+) -> CoreResult<()> {
     let Some(host) = url.host_str() else {
         return Err(CoreError::InvalidInput("URL must include a host".into()));
     };
@@ -304,12 +424,30 @@ pub(super) fn validate_proxy_target_host(
             }
         };
         if is_loopback {
-            if !allow_loopback {
+            if !(allow_loopback || allow_private) {
                 return Err(CoreError::InvalidInput(
-                    "loopback proxy destinations are disabled".into(),
+                    "loopback proxy destinations are disabled (set OM_ALLOW_PRIVATE_RELAY_UPSTREAMS=1 to allow local relays)".into(),
                 ));
             }
             return Ok(());
+        }
+        if allow_private {
+            let is_rfc1918_or_tailscale = match ip {
+                IpAddr::V4(v4) => {
+                    let [a, b, _, _] = v4.octets();
+                    v4.is_private() || (a == 100 && (64..=127).contains(&b))
+                }
+                IpAddr::V6(v6) => {
+                    (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || v6.to_ipv4_mapped().is_some_and(|v4| {
+                            let [a, b, _, _] = v4.octets();
+                            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+                        })
+                }
+            };
+            if is_rfc1918_or_tailscale {
+                return Ok(());
+            }
         }
         let disallowed = match ip {
             IpAddr::V4(v4) => crate::api::push::is_disallowed_ipv4(v4),
@@ -327,18 +465,19 @@ pub(super) fn validate_proxy_target_host(
     }
     let domain = host.trim_end_matches('.').to_ascii_lowercase();
     if domain == "localhost" || domain.ends_with(".localhost") {
-        if !allow_loopback {
+        if !(allow_loopback || allow_private) {
             return Err(CoreError::InvalidInput(
-                "localhost proxy destinations are disabled".into(),
+                "localhost proxy destinations are disabled (set OM_ALLOW_PRIVATE_RELAY_UPSTREAMS=1 to allow local relays)".into(),
             ));
         }
         return Ok(());
     }
-    if domain.ends_with(".internal")
-        || domain.ends_with(".local")
-        || domain == "metadata"
-        || domain == "metadata.google.internal"
-    {
+    if domain == "metadata" || domain == "metadata.google.internal" {
+        return Err(CoreError::InvalidInput(format!(
+            "proxy destination host `{domain}` is not a public destination"
+        )));
+    }
+    if !allow_private && (domain.ends_with(".internal") || domain.ends_with(".local")) {
         return Err(CoreError::InvalidInput(format!(
             "proxy destination host `{domain}` is not a public destination"
         )));
@@ -626,12 +765,37 @@ impl KeyProxy {
         self.inner.pools.as_ref()
     }
 
+    /// Computes the agent environment variables for `space_id` using `token`.
+    /// Only providers that have either a static host key or an enabled subscription pool in
+    /// `space_id` are injected so unconfigured providers do not hijack a user's local CLI login.
+    pub fn env_for_space(&self, space_id: Option<&SpaceId>, token: &str) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        for p in self.inner.providers.values() {
+            let has_pool = self
+                .inner
+                .pools
+                .as_ref()
+                .zip(space_id)
+                .is_some_and(|(router, space)| router.pool_for(space, &p.config.id).is_some());
+            if p.key_header.is_none() && !has_pool {
+                continue;
+            }
+            let (base_env, key_env) = p.config.env_names();
+            env.insert(base_env, format!("http://{}/p/{}", self.inner.addr, p.config.id));
+            if p.config.kind == ProviderKind::OpenAi && key_env == "OPENAI_API_KEY" {
+                env.insert("CODEX_API_KEY".into(), token.to_owned());
+            }
+            env.insert(key_env, token.to_owned());
+        }
+        env
+    }
+
     fn issue(&self, session_id: &SessionId, space_id: Option<SpaceId>) -> CoreResult<SessionGrant> {
         let token = new_token()?;
         let h = hash(&token);
         let grant = Arc::new(Grant {
             session_id: session_id.clone(),
-            space_id,
+            space_id: space_id.clone(),
             expires_at: Instant::now() + self.inner.config.token_ttl,
             credit_turn: self.has_credit_pool().then(CreditTurn::default),
             requests: AtomicU64::new(0),
@@ -646,12 +810,7 @@ impl KeyProxy {
             }
             store.grants.insert(h, grant);
         }
-        let mut env = BTreeMap::new();
-        for p in self.inner.providers.values().map(|p| &p.config) {
-            let (base_env, key_env) = p.env_names();
-            env.insert(base_env, format!("http://{}/p/{}", self.inner.addr, p.id));
-            env.insert(key_env, token.clone());
-        }
+        let env = self.env_for_space(space_id.as_ref(), &token);
         Ok(SessionGrant { token, env })
     }
 
@@ -1309,24 +1468,49 @@ async fn forward_pooled(
         };
         excluded.insert(lease.account_id.clone());
         let base = lease.base.as_ref().unwrap_or(&t.provider.base);
-        let Some(url) = upstream_url(base, t.raw_rest, t.query) else {
+        let effective_rest = if lease.kind == om_core::subscription_pool::PoolAccountKind::CodexOauth
+        {
+            t.raw_rest.strip_prefix("v1/").unwrap_or(t.raw_rest)
+        } else {
+            t.raw_rest
+        };
+        let Some(url) = upstream_url(base, effective_rest, t.query) else {
             settle_rejected(charge).await;
             return error(StatusCode::BAD_REQUEST, "path not allowed");
-        };
-        let Some(key) = key_header(t.provider.config.kind, &lease.secret.api_key) else {
-            router.report(&lease, Outcome::unusable_key());
-            continue;
         };
         let Some(client) = proxy.egress_client(lease.secret.egress_proxy_url.as_deref()) else {
             router.report(&lease, Outcome::transport());
             continue;
         };
+        let mut active_secret = match router
+            .ensure_fresh_oauth_secret(&lease, &client, false)
+            .await
+        {
+            Ok(sec) => sec,
+            Err(pool::OAuthRefreshError::Rejected(_)) => {
+                router.report(&lease, Outcome::unusable_key());
+                continue;
+            }
+            Err(pool::OAuthRefreshError::Transport) => {
+                router.report(&lease, Outcome::transport());
+                continue;
+            }
+        };
         let mut headers = t.headers.clone();
-        set_key(&mut headers, t.provider.config.kind, key);
+        if !apply_account_headers(
+            &mut headers,
+            t.provider.config.kind,
+            lease.kind,
+            &active_secret,
+        ) {
+            router.report(&lease, Outcome::unusable_key());
+            continue;
+        }
         // A conversation kept on this account by its affinity is asked once more after
         // a passing failure (an overload, a plain 5xx) before it moves, so its prompt
         // cache is not thrown away for a blip.
         let mut kept_retry = lease.kept && !lease.strict;
+        let mut oauth_refreshed_on_401 = false;
         let reply = loop {
             let sent = client
                 .request(t.method.clone(), url.clone())
@@ -1362,6 +1546,32 @@ async fn forward_pooled(
                 }
             };
             let status = resp.status().as_u16();
+            if status == 401
+                && !oauth_refreshed_on_401
+                && matches!(
+                    lease.kind,
+                    om_core::subscription_pool::PoolAccountKind::ClaudeOauth
+                        | om_core::subscription_pool::PoolAccountKind::CodexOauth
+                )
+                && active_secret.refresh_token.is_some()
+            {
+                oauth_refreshed_on_401 = true;
+                if let Ok(fresh) = router
+                    .ensure_fresh_oauth_secret(&lease, &client, true)
+                    .await
+                {
+                    active_secret = fresh;
+                    headers = t.headers.clone();
+                    if apply_account_headers(
+                        &mut headers,
+                        t.provider.config.kind,
+                        lease.kind,
+                        &active_secret,
+                    ) {
+                        continue;
+                    }
+                }
+            }
             let mut reply = credit_meter::UpstreamReply::from(resp);
             let html = (200..300).contains(&status)
                 && reply
@@ -1441,6 +1651,7 @@ fn router_attempts(router: &pool::PoolRouter) -> usize {
 pub struct ProxyEnvSandbox {
     inner: Arc<dyn Sandbox>,
     env: BTreeMap<String, String>,
+    live: Option<(KeyProxy, Option<SpaceId>, String)>,
 }
 
 impl ProxyEnvSandbox {
@@ -1448,6 +1659,22 @@ impl ProxyEnvSandbox {
         Self {
             inner,
             env: grant.env.clone(),
+            live: None,
+        }
+    }
+
+    /// Recomputes active provider env vars on each turn so newly imported subscription pools
+    /// take effect immediately on existing sessions.
+    pub fn live(
+        inner: Arc<dyn Sandbox>,
+        proxy: KeyProxy,
+        space: Option<SpaceId>,
+        grant: &SessionGrant,
+    ) -> Self {
+        Self {
+            inner,
+            env: grant.env.clone(),
+            live: Some((proxy, space, grant.token.clone())),
         }
     }
 }
@@ -1459,10 +1686,14 @@ impl Sandbox for ProxyEnvSandbox {
 
     fn wrap(&self, spec: &SandboxSpec, mut cmd: CommandSpec) -> CoreResult<CommandSpec> {
         let mut spec = spec.clone();
-        if !self.env.is_empty() {
+        let env = match &self.live {
+            Some((proxy, space, token)) => proxy.env_for_space(space.as_ref(), token),
+            None => self.env.clone(),
+        };
+        if !env.is_empty() {
             spec.network = true;
             // The proxy's values win over anything the harness set for the same variable.
-            cmd.env.extend(self.env.clone());
+            cmd.env.extend(env);
         }
         self.inner.wrap(&spec, cmd)
     }

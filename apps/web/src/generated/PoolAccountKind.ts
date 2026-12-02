@@ -3,4 +3,4 @@
 /**
  * What kind of upstream credential an account holds.
  */
-export type PoolAccountKind = "api_key" | "external_relay";
+export type PoolAccountKind = "api_key" | "external_relay" | "claude_oauth" | "codex_oauth";

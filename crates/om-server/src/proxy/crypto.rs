@@ -14,6 +14,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use om_core::{CoreError, CoreResult};
 use std::fmt;
+use std::path::Path;
 
 /// Environment variable holding the credential key.
 pub const CREDENTIAL_KEY_ENV: &str = "OM_CREDENTIAL_KEY";
@@ -44,6 +45,57 @@ impl CredentialCipher {
             Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => Err(CoreError::InvalidInput(format!(
                 "{CREDENTIAL_KEY_ENV} must be 64 hex characters"
+            ))),
+        }
+    }
+
+    /// Loads the credential cipher from [`CREDENTIAL_KEY_ENV`] if set, otherwise loads or
+    /// creates a `0600` 32-byte random hex key file at `<data_dir>/credential.key`.
+    pub fn load_or_create_in_dir(data_dir: &Path) -> CoreResult<Self> {
+        if let Some(cipher) = Self::from_env()? {
+            return Ok(cipher);
+        }
+        let path = data_dir.join("credential.key");
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            return Self::from_hex(raw.trim());
+        }
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key)
+            .map_err(|e| CoreError::Storage(format!("OS random source failed: {e}")))?;
+        let hex = hex_encode(&key);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                file.write_all(hex.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| {
+                        CoreError::Storage(format!(
+                            "failed to write credential key file {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                Self::from_key(&key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let raw = std::fs::read_to_string(&path).map_err(|read_err| {
+                    CoreError::Storage(format!(
+                        "failed to read credential key file {}: {read_err}",
+                        path.display()
+                    ))
+                })?;
+                Self::from_hex(raw.trim())
+            }
+            Err(e) => Err(CoreError::Storage(format!(
+                "failed to create credential key file {}: {e}",
+                path.display()
             ))),
         }
     }

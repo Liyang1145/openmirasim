@@ -30,13 +30,16 @@ use crate::db::{
     AccountChange, Authorize, Db, PoolSnapshot, StoredAccountState, StoredPoolAccount,
 };
 use axum::http::HeaderMap;
+use base64::Engine as _;
 use om_core::ids::{PoolAccountId, PoolId, SessionId, SpaceId};
+use om_core::proxy::ProviderKind;
 use om_core::subscription_pool::{
     AddPoolAccountRequest, CreatePoolRequest, DEFAULT_DRAIN_THRESHOLD_PCT, DEFAULT_MAX_CONCURRENCY,
     DEFAULT_STICKY_TTL_SECS, PoolAccountKind, PoolAccountState, PoolAccountStatus,
-    PoolAccountSummary, PoolFailoverEvent, PoolStrategy, RateLimitPlacement,
+    PoolAccountSummary, PoolFailoverEvent, PoolStrategy, RateLimitPlacement, RelayAuthMode,
     ReorderPoolAccountsRequest, SessionAffinity, SubscriptionPool, SubscriptionPoolDetail,
-    UpdatePoolAccountRequest, UpdatePoolRequest, validate_api_key, validate_concurrency,
+    UpdatePoolAccountRequest, UpdatePoolRequest, validate_account_id, validate_api_key,
+    validate_concurrency, validate_refresh_token,
 };
 use om_core::{CoreError, CoreResult, now_ms};
 use serde::{Deserialize, Serialize};
@@ -45,6 +48,64 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
+
+/// Official Claude Code (`cc`) OAuth client id & token refresh endpoint.
+pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub const CLAUDE_OAUTH_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+/// Official Codex CLI (`codex`) OAuth client id, token endpoint, and ChatGPT backend base URL.
+pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_OAUTH_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+/// Refresh OAuth access tokens proactively when within 5 minutes of expiry.
+const OAUTH_REFRESH_LEAD_MS: i64 = 5 * 60 * 1000;
+
+/// Non-secret metadata decoded from the payload segment of a JWT (no signature check; used
+/// purely for expiry scheduling and extracting ChatGPT workspace `account_id`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct JwtMetadata {
+    pub expires_at_ms: Option<i64>,
+    pub chatgpt_account_id: Option<String>,
+    pub plan_type: Option<String>,
+}
+
+pub(crate) fn extract_jwt_metadata(token: &str) -> JwtMetadata {
+    let mut parts = token.split('.');
+    let (Some(_hdr), Some(payload_b64), Some(_sig)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return JwtMetadata::default();
+    };
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64));
+    let Ok(bytes) = decoded else {
+        return JwtMetadata::default();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return JwtMetadata::default();
+    };
+    let expires_at_ms = val
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .map(|s| s.saturating_mul(1000));
+    let auth_claim = val.get("https://api.openai.com/auth");
+    let chatgpt_account_id = auth_claim
+        .and_then(|c| c.get("chatgpt_account_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let plan_type = auth_claim
+        .and_then(|c| c.get("chatgpt_plan_type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    JwtMetadata {
+        expires_at_ms,
+        chatgpt_account_id,
+        plan_type,
+    }
+}
 
 /// Length of the local request window used by `soft_limit_requests_5h`.
 pub const WINDOW_MS: i64 = 5 * 3600 * 1000;
@@ -71,6 +132,15 @@ pub struct PoolRouterConfig {
     pub max_attempts: usize,
     /// Allow loopback and plain-HTTP relay/egress targets (tests only; disabled by default).
     pub allow_loopback_targets: bool,
+    /// Allow loopback & RFC1918 LAN `http(s)` OpenAI/Anthropic-compatible relays (e.g. Ollama,
+    /// vLLM, LAN New-API), while still blocking link-local / cloud metadata addresses.
+    pub allow_private_upstreams: bool,
+    /// Override for Claude Code OAuth refresh endpoint (tests).
+    pub claude_oauth_token_url: String,
+    /// Override for Codex CLI OAuth refresh endpoint (tests).
+    pub codex_oauth_token_url: String,
+    /// Override for Codex ChatGPT OAuth backend base URL (tests).
+    pub codex_oauth_base_url: String,
 }
 
 impl Default for PoolRouterConfig {
@@ -81,6 +151,10 @@ impl Default for PoolRouterConfig {
             manual_switch_cooldown: Duration::from_secs(3600),
             max_attempts: 4,
             allow_loopback_targets: false,
+            allow_private_upstreams: false,
+            claude_oauth_token_url: CLAUDE_OAUTH_TOKEN_URL.into(),
+            codex_oauth_token_url: CODEX_OAUTH_TOKEN_URL.into(),
+            codex_oauth_base_url: CODEX_OAUTH_BASE_URL.into(),
         }
     }
 }
@@ -91,12 +165,25 @@ struct SecretPayload {
     api_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     egress_proxy_url: Option<String>,
+    #[serde(default)]
+    auth_mode: RelayAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
 }
 
-/// An account's decrypted secret. `Debug` never prints it.
+/// An account's decrypted secret. `Debug` never prints secret tokens or proxy URLs.
+#[derive(Clone)]
 pub struct AccountSecret {
     pub api_key: String,
     pub egress_proxy_url: Option<String>,
+    pub auth_mode: RelayAuthMode,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
+    pub account_id: Option<String>,
 }
 
 impl fmt::Debug for AccountSecret {
@@ -104,6 +191,10 @@ impl fmt::Debug for AccountSecret {
         f.debug_struct("AccountSecret")
             .field("api_key", &"<redacted>")
             .field("has_egress_proxy", &self.egress_proxy_url.is_some())
+            .field("auth_mode", &self.auth_mode)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
             .finish()
     }
 }
@@ -264,6 +355,13 @@ pub enum AcquireError {
     Busy,
 }
 
+/// Outcome of an OAuth token refresh attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OAuthRefreshError {
+    Transport,
+    Rejected(String),
+}
+
 /// How an upstream answered a leased request.
 #[derive(Debug)]
 pub enum Outcome<'a> {
@@ -365,11 +463,13 @@ pub struct PoolRouter {
     db: Db,
     cipher: CredentialCipher,
     config: PoolRouterConfig,
-    /// Key-proxy provider ids pools may serve.
-    providers: HashSet<String>,
+    /// Key-proxy provider ids pools may serve, mapped to their protocol kind.
+    provider_kinds: HashMap<String, ProviderKind>,
     state: Mutex<State>,
     events: broadcast::Sender<PoolFailoverEvent>,
     reload_lock: tokio::sync::Mutex<()>,
+    /// Per-account locks serializing OAuth refresh token rotations.
+    refresh_locks: Mutex<HashMap<PoolAccountId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl fmt::Debug for PoolRouter {
@@ -377,6 +477,14 @@ impl fmt::Debug for PoolRouter {
         f.debug_struct("PoolRouter")
             .field("config", &self.config)
             .finish_non_exhaustive()
+    }
+}
+
+fn infer_provider_kind(id: &str) -> ProviderKind {
+    if id.eq_ignore_ascii_case("anthropic") {
+        ProviderKind::Anthropic
+    } else {
+        ProviderKind::OpenAi
     }
 }
 
@@ -389,15 +497,33 @@ impl PoolRouter {
         config: PoolRouterConfig,
         providers: impl IntoIterator<Item = String>,
     ) -> CoreResult<Arc<Self>> {
+        let kinds = providers
+            .into_iter()
+            .map(|id| {
+                let k = infer_provider_kind(&id);
+                (id, k)
+            })
+            .collect::<HashMap<_, _>>();
+        Self::load_with_kinds(db, cipher, config, kinds).await
+    }
+
+    /// Loads every pool with explicit `(provider_id -> ProviderKind)` mapping.
+    pub async fn load_with_kinds(
+        db: Db,
+        cipher: CredentialCipher,
+        config: PoolRouterConfig,
+        provider_kinds: impl IntoIterator<Item = (String, ProviderKind)>,
+    ) -> CoreResult<Arc<Self>> {
         let (events, _) = broadcast::channel(256);
         let router = Arc::new(Self {
             db,
             cipher,
             config,
-            providers: providers.into_iter().collect(),
+            provider_kinds: provider_kinds.into_iter().collect(),
             state: Mutex::new(State::default()),
             events,
             reload_lock: tokio::sync::Mutex::new(()),
+            refresh_locks: Mutex::new(HashMap::new()),
         });
         let snapshots = router.db.load_all_pools().await?;
         {
@@ -421,6 +547,16 @@ impl PoolRouter {
         self.config.max_attempts.max(1)
     }
 
+    /// Whether private/loopback `http(s)` relay upstreams are allowed.
+    pub fn allow_private_upstreams(&self) -> bool {
+        self.config.allow_private_upstreams || self.config.allow_loopback_targets
+    }
+
+    /// Known provider kind, if registered.
+    pub fn provider_kind(&self, provider: &str) -> Option<ProviderKind> {
+        self.provider_kinds.get(provider).copied()
+    }
+
     /// Failover events, for consoles.
     pub fn subscribe(&self) -> broadcast::Receiver<PoolFailoverEvent> {
         self.events.subscribe()
@@ -435,7 +571,24 @@ impl PoolRouter {
         Some(Arc::new(AccountSecret {
             api_key: payload.api_key,
             egress_proxy_url: payload.egress_proxy_url,
+            auth_mode: payload.auth_mode,
+            refresh_token: payload.refresh_token,
+            expires_at: payload.expires_at,
+            account_id: payload.account_id,
         }))
+    }
+
+    fn resolve_account_base(&self, summary: &PoolAccountSummary) -> Option<reqwest::Url> {
+        match summary.kind {
+            PoolAccountKind::ExternalRelay => summary
+                .upstream_base_url
+                .as_deref()
+                .and_then(|u| super::parse_upstream_base(u).ok()),
+            PoolAccountKind::CodexOauth => {
+                super::parse_upstream_base(&self.config.codex_oauth_base_url).ok()
+            }
+            PoolAccountKind::ApiKey | PoolAccountKind::ClaudeOauth => None,
+        }
     }
 
     /// Builds a pool's runtime view from a snapshot, keeping the live state of accounts
@@ -450,11 +603,7 @@ impl PoolRouter {
                     .position(|a| a.summary.id == stored.summary.id)?;
                 Some(p.accounts.swap_remove(i))
             });
-            let base = stored
-                .summary
-                .upstream_base_url
-                .as_deref()
-                .and_then(|u| super::parse_upstream_base(u).ok());
+            let base = self.resolve_account_base(&stored.summary);
             match old {
                 Some(mut a) if a.ciphertext == stored.secret_ciphertext => {
                     a.summary = stored.summary;
@@ -1032,6 +1181,17 @@ impl PoolRouter {
                     Some(u) if u <= now => PoolAccountState::Ready,
                     _ => a.state.clone(),
                 };
+                let (has_refresh_token, token_expires_at, oauth_account_id, auth_mode) =
+                    match a.secret.as_deref() {
+                        Some(sec) => (
+                            sec.refresh_token.is_some(),
+                            sec.expires_at,
+                            sec.account_id.clone(),
+                            (a.summary.kind == PoolAccountKind::ExternalRelay)
+                                .then_some(sec.auth_mode),
+                        ),
+                        None => (false, None, None, None),
+                    };
                 PoolAccountStatus {
                     account: a.summary.clone(),
                     active: active.as_ref() == Some(&a.summary.id),
@@ -1040,6 +1200,10 @@ impl PoolRouter {
                     requests_in_window: a.requests_in_window,
                     in_flight: a.in_flight,
                     last_used_at: a.last_used_at,
+                    has_refresh_token,
+                    token_expires_at,
+                    oauth_account_id,
+                    auth_mode,
                 }
             })
             .collect();
@@ -1098,7 +1262,7 @@ impl PoolRouter {
         req: CreatePoolRequest,
         auth: Authorize,
     ) -> CoreResult<SubscriptionPoolDetail> {
-        if !self.providers.contains(&req.provider) {
+        if !self.provider_kinds.contains_key(&req.provider) {
             return Err(CoreError::InvalidInput(format!(
                 "unknown provider `{}`",
                 req.provider
@@ -1170,25 +1334,20 @@ impl PoolRouter {
                 "egress_proxy_url must be an http, https or socks5h URL with a host".into(),
             ));
         }
-        super::validate_proxy_target_host(&parsed, self.config.allow_loopback_targets)?;
+        super::validate_proxy_target_host_with_policy(
+            &parsed,
+            self.config.allow_loopback_targets,
+            self.config.allow_private_upstreams,
+        )?;
         reqwest::Proxy::all(url).map_err(|_| {
             CoreError::InvalidInput("egress_proxy_url is not a usable proxy".into())
         })?;
         Ok(())
     }
 
-    fn seal(
-        &self,
-        id: &PoolAccountId,
-        api_key: String,
-        egress: Option<String>,
-    ) -> CoreResult<String> {
-        let payload = serde_json::to_vec(&SecretPayload {
-            api_key,
-            egress_proxy_url: egress,
-        })
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        self.cipher.encrypt(&payload, id.as_str())
+    fn seal_payload(&self, id: &PoolAccountId, payload: &SecretPayload) -> CoreResult<String> {
+        let raw = serde_json::to_vec(payload).map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.cipher.encrypt(&raw, id.as_str())
     }
 
     /// Adds an account to a pool.
@@ -1209,10 +1368,17 @@ impl PoolRouter {
         let base = match (req.kind, &req.upstream_base_url) {
             (PoolAccountKind::ExternalRelay, Some(u)) => {
                 let parsed = super::parse_upstream_base(u)?;
-                super::validate_proxy_target_host(&parsed, self.config.allow_loopback_targets)?;
-                if !self.config.allow_loopback_targets && parsed.scheme() != "https" {
+                super::validate_proxy_target_host_with_policy(
+                    &parsed,
+                    self.config.allow_loopback_targets,
+                    self.config.allow_private_upstreams,
+                )?;
+                let allow_http =
+                    self.config.allow_loopback_targets || self.config.allow_private_upstreams;
+                if !allow_http && parsed.scheme() != "https" {
                     return Err(CoreError::InvalidInput(
-                        "external relay upstream_base_url must use https".into(),
+                        "external relay upstream_base_url must use https (set OM_ALLOW_PRIVATE_RELAY_UPSTREAMS=1 for local/LAN http relays)"
+                            .into(),
                     ));
                 }
                 Some(parsed.as_str().trim_end_matches('/').to_owned())
@@ -1222,13 +1388,47 @@ impl PoolRouter {
                     "an external relay needs upstream_base_url".into(),
                 ));
             }
-            (PoolAccountKind::ApiKey, Some(_)) => {
+            (
+                PoolAccountKind::ApiKey | PoolAccountKind::ClaudeOauth | PoolAccountKind::CodexOauth,
+                Some(_),
+            ) => {
                 return Err(CoreError::InvalidInput(
-                    "an api_key account uses the provider's upstream; add a relay to use another URL"
-                        .into(),
+                    "only external_relay accounts may set upstream_base_url".into(),
                 ));
             }
-            (PoolAccountKind::ApiKey, None) => None,
+            (
+                PoolAccountKind::ApiKey | PoolAccountKind::ClaudeOauth | PoolAccountKind::CodexOauth,
+                None,
+            ) => None,
+        };
+        let refresh_token = req
+            .refresh_token
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(rt) = &refresh_token {
+            validate_refresh_token(rt)?;
+        }
+        let mut account_id = req
+            .account_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut expires_at = req.expires_at;
+        if req.kind == PoolAccountKind::CodexOauth {
+            let meta = extract_jwt_metadata(&req.api_key);
+            if account_id.is_none() {
+                account_id = meta.chatgpt_account_id;
+            }
+            if expires_at.is_none() {
+                expires_at = meta.expires_at_ms;
+            }
+        }
+        if let Some(aid) = &account_id {
+            validate_account_id(aid)?;
+        }
+        let auth_mode = if req.kind == PoolAccountKind::ExternalRelay {
+            req.auth_mode.unwrap_or_default()
+        } else {
+            RelayAuthMode::Default
         };
         let egress = req.egress_proxy_url.filter(|u| !u.trim().is_empty());
         if let Some(e) = &egress {
@@ -1236,8 +1436,16 @@ impl PoolRouter {
         }
         let id = PoolAccountId::new();
         let now = now_ms();
+        let payload = SecretPayload {
+            api_key: req.api_key,
+            egress_proxy_url: egress.clone(),
+            auth_mode,
+            refresh_token,
+            expires_at,
+            account_id,
+        };
         let account = StoredPoolAccount {
-            secret_ciphertext: self.seal(&id, req.api_key, egress.clone())?,
+            secret_ciphertext: self.seal_payload(&id, &payload)?,
             summary: PoolAccountSummary {
                 id,
                 pool_id: pool_id.clone(),
@@ -1261,7 +1469,7 @@ impl PoolRouter {
         self.detail(&pool.space_id, pool_id)
     }
 
-    /// Changes an account. A new key or egress proxy also clears its state.
+    /// Changes an account. Updating secrets/auth also clears any prior failure state.
     pub async fn update_account(
         &self,
         account_id: &PoolAccountId,
@@ -1276,18 +1484,24 @@ impl PoolRouter {
                 "soft_limit_requests_5h must be at least 1".into(),
             ));
         }
-        let secret = if req.api_key.is_some() || req.egress_proxy_url.is_some() {
+        let touches_secret = req.api_key.is_some()
+            || req.egress_proxy_url.is_some()
+            || req.refresh_token.is_some()
+            || req.expires_at.is_some()
+            || req.account_id.is_some()
+            || req.auth_mode.is_some();
+        let secret = if touches_secret {
             // Keep the parts not being replaced.
-            let current = {
+            let found = {
                 let st = self.lock();
                 st.pools
                     .values()
                     .flat_map(|p| p.accounts.iter())
                     .find(|a| &a.summary.id == account_id)
-                    .map(|a| a.secret.clone())
+                    .map(|a| (a.summary.kind, a.secret.clone()))
             };
-            let current =
-                current.ok_or_else(|| CoreError::NotFound(format!("pool account {account_id}")))?;
+            let (kind, current) =
+                found.ok_or_else(|| CoreError::NotFound(format!("pool account {account_id}")))?;
             let api_key = match (&req.api_key, &current) {
                 (Some(k), _) => {
                     validate_api_key(k)?;
@@ -1308,8 +1522,52 @@ impl PoolRouter {
                 }
                 None => current.as_ref().and_then(|c| c.egress_proxy_url.clone()),
             };
+            let refresh_token = match &req.refresh_token {
+                Some(rt) if rt.trim().is_empty() => None,
+                Some(rt) => {
+                    let trimmed = rt.trim().to_owned();
+                    validate_refresh_token(&trimmed)?;
+                    Some(trimmed)
+                }
+                None => current.as_ref().and_then(|c| c.refresh_token.clone()),
+            };
+            let mut oauth_account_id = match &req.account_id {
+                Some(aid) if aid.trim().is_empty() => None,
+                Some(aid) => {
+                    let trimmed = aid.trim().to_owned();
+                    validate_account_id(&trimmed)?;
+                    Some(trimmed)
+                }
+                None => current.as_ref().and_then(|c| c.account_id.clone()),
+            };
+            let mut expires_at = req
+                .expires_at
+                .or_else(|| current.as_ref().and_then(|c| c.expires_at));
+            if kind == PoolAccountKind::CodexOauth && req.api_key.is_some() {
+                let meta = extract_jwt_metadata(&api_key);
+                if req.account_id.is_none() && meta.chatgpt_account_id.is_some() {
+                    oauth_account_id = meta.chatgpt_account_id;
+                }
+                if req.expires_at.is_none() && meta.expires_at_ms.is_some() {
+                    expires_at = meta.expires_at_ms;
+                }
+            }
+            let auth_mode = if kind == PoolAccountKind::ExternalRelay {
+                req.auth_mode
+                    .unwrap_or_else(|| current.as_ref().map_or(RelayAuthMode::Default, |c| c.auth_mode))
+            } else {
+                RelayAuthMode::Default
+            };
             let has_egress = egress.is_some();
-            Some((self.seal(account_id, api_key, egress)?, has_egress))
+            let payload = SecretPayload {
+                api_key,
+                egress_proxy_url: egress,
+                auth_mode,
+                refresh_token,
+                expires_at,
+                account_id: oauth_account_id,
+            };
+            Some((self.seal_payload(account_id, &payload)?, has_egress))
         } else {
             None
         };
@@ -1331,6 +1589,211 @@ impl PoolRouter {
         let pool = self.db.get_pool(&acc.summary.pool_id).await?;
         self.reload_space(&pool.space_id).await?;
         self.detail(&pool.space_id, &pool.id)
+    }
+
+    /// Returns a fresh OAuth secret for `lease`, rotating via `refresh_token` if expired
+    /// (within 5 minutes) or `force == true`. Concurrent callers for the same account share
+    /// one serialized refresh lock so refresh tokens are never reused simultaneously.
+    pub(super) async fn ensure_fresh_oauth_secret(
+        &self,
+        lease: &PoolLease,
+        client: &reqwest::Client,
+        force: bool,
+    ) -> Result<Arc<AccountSecret>, OAuthRefreshError> {
+        if !matches!(
+            lease.kind,
+            PoolAccountKind::ClaudeOauth | PoolAccountKind::CodexOauth
+        ) {
+            return Ok(lease.secret.clone());
+        }
+        let needs_refresh = |sec: &AccountSecret| -> bool {
+            if sec.refresh_token.is_none() {
+                return false;
+            }
+            if force {
+                return true;
+            }
+            sec.expires_at
+                .is_some_and(|exp| exp <= now_ms().saturating_add(OAUTH_REFRESH_LEAD_MS))
+        };
+        if !needs_refresh(&lease.secret) {
+            return Ok(lease.secret.clone());
+        }
+
+        let lock = {
+            let mut map = self
+                .refresh_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(lease.account_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+
+        // Re-check latest in-memory secret in case another request already refreshed it.
+        let latest = {
+            let st = self.lock();
+            st.pools
+                .get(&lease.pool_id)
+                .and_then(|p| p.accounts.iter().find(|a| a.summary.id == lease.account_id))
+                .and_then(|a| a.secret.clone())
+        };
+        let current = latest.unwrap_or_else(|| lease.secret.clone());
+        if !force && !needs_refresh(&current) {
+            return Ok(current);
+        }
+        if force && current.api_key != lease.secret.api_key {
+            return Ok(current);
+        }
+        let Some(refresh_token) = current.refresh_token.clone() else {
+            return Ok(current);
+        };
+
+        let (url, client_id, is_claude) = match lease.kind {
+            PoolAccountKind::ClaudeOauth => (
+                self.config.claude_oauth_token_url.as_str(),
+                CLAUDE_OAUTH_CLIENT_ID,
+                true,
+            ),
+            PoolAccountKind::CodexOauth => (
+                self.config.codex_oauth_token_url.as_str(),
+                CODEX_OAUTH_CLIENT_ID,
+                false,
+            ),
+            _ => return Ok(current),
+        };
+
+        let mut req_builder = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json");
+        if is_claude {
+            req_builder = req_builder
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header(reqwest::header::USER_AGENT, "claude-code/2.0");
+        }
+        let resp = req_builder
+            .json(&serde_json::json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            }))
+            .send()
+            .await
+            .map_err(|_| OAuthRefreshError::Transport)?;
+
+        let status = resp.status().as_u16();
+        let body = resp
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or(serde_json::Value::Null);
+        if !(200..300).contains(&status) {
+            return if matches!(status, 400 | 401 | 403) {
+                Err(OAuthRefreshError::Rejected(format!(
+                    "OAuth token refresh failed (HTTP {status})"
+                )))
+            } else {
+                Err(OAuthRefreshError::Transport)
+            };
+        }
+
+        let Some(new_access) = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Err(OAuthRefreshError::Rejected(
+                "OAuth token refresh response missing access_token".into(),
+            ));
+        };
+        if validate_api_key(&new_access).is_err() {
+            return Err(OAuthRefreshError::Rejected(
+                "refreshed OAuth access_token has invalid format".into(),
+            ));
+        }
+
+        let new_refresh = body
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && validate_refresh_token(s).is_ok())
+            .map(ToOwned::to_owned)
+            .or_else(|| current.refresh_token.clone());
+
+        let new_expires_at = body
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .filter(|&secs| secs > 0)
+            .map(|secs| now_ms().saturating_add(secs.saturating_mul(1000)))
+            .or_else(|| {
+                if !is_claude {
+                    extract_jwt_metadata(&new_access).expires_at_ms
+                } else {
+                    None
+                }
+            })
+            .or(current.expires_at);
+
+        let new_account_id = if !is_claude {
+            extract_jwt_metadata(&new_access)
+                .chatgpt_account_id
+                .or_else(|| current.account_id.clone())
+        } else {
+            current.account_id.clone()
+        };
+
+        let payload = SecretPayload {
+            api_key: new_access.clone(),
+            egress_proxy_url: current.egress_proxy_url.clone(),
+            auth_mode: current.auth_mode,
+            refresh_token: new_refresh.clone(),
+            expires_at: new_expires_at,
+            account_id: new_account_id.clone(),
+        };
+        let sealed = self
+            .seal_payload(&lease.account_id, &payload)
+            .map_err(|_| OAuthRefreshError::Transport)?;
+
+        if let Err(e) = self
+            .db
+            .rotate_pool_account_secret(&lease.account_id, sealed.clone())
+            .await
+        {
+            tracing::warn!(
+                account = %lease.account_id,
+                error = %e,
+                "failed to persist rotated OAuth token to SQLite"
+            );
+        }
+
+        let updated = Arc::new(AccountSecret {
+            api_key: new_access,
+            egress_proxy_url: current.egress_proxy_url.clone(),
+            auth_mode: current.auth_mode,
+            refresh_token: new_refresh,
+            expires_at: new_expires_at,
+            account_id: new_account_id,
+        });
+        {
+            let mut st = self.lock();
+            if let Some(a) = st.pools.get_mut(&lease.pool_id).and_then(|p| {
+                p.accounts
+                    .iter_mut()
+                    .find(|a| a.summary.id == lease.account_id)
+            }) {
+                a.secret = Some(updated.clone());
+                a.ciphertext = sealed;
+            }
+        }
+        tracing::info!(
+            account = %lease.account_id,
+            kind = ?lease.kind,
+            "refreshed OAuth subscription token"
+        );
+        Ok(updated)
     }
 
     pub async fn delete_account(

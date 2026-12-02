@@ -537,6 +537,24 @@ impl Db {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
             let pool = pool_for_admin(&tx, auth, &account.summary.pool_id)?;
+            match account.summary.kind {
+                om_core::subscription_pool::PoolAccountKind::ClaudeOauth
+                    if !pool.provider.eq_ignore_ascii_case("anthropic") =>
+                {
+                    return Err(CoreError::InvalidInput(
+                        "claude_oauth accounts can only be added to an anthropic pool".into(),
+                    ));
+                }
+                om_core::subscription_pool::PoolAccountKind::CodexOauth
+                    if pool.provider.eq_ignore_ascii_case("anthropic") =>
+                {
+                    return Err(CoreError::InvalidInput(
+                        "codex_oauth accounts can only be added to an OpenAI-compatible pool"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
             let (count, max_priority): (i64, Option<i64>) = tx
                 .query_row(
                     "SELECT COUNT(*), MAX(priority) FROM pool_accounts WHERE pool_id = ?1",
@@ -775,6 +793,27 @@ impl Db {
             audit::insert(&tx, Some(&actor), &action, &target, &detail)?;
             tx.commit().map_err(storage)?;
             Ok(pool)
+        })
+        .await
+    }
+
+    /// Updates an account's encrypted secret ciphertext during runtime OAuth token rotation
+    /// (without requiring an interactive admin authorization check).
+    pub async fn rotate_pool_account_secret(
+        &self,
+        id: &PoolAccountId,
+        secret_ciphertext: String,
+    ) -> CoreResult<()> {
+        let id = id.clone();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE pool_accounts
+                 SET secret_ciphertext = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![id.as_str(), secret_ciphertext, now_ms()],
+            )
+            .map_err(storage)?;
+            Ok(())
         })
         .await
     }

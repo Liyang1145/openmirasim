@@ -146,6 +146,106 @@ pub enum CtlCommand {
         #[command(subcommand)]
         action: HubCmd,
     },
+    /// Manage subscription pools & import Claude Code / Codex / OpenAI- or Anthropic-compatible APIs.
+    Pools {
+        #[command(subcommand)]
+        action: PoolCmd,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliImportSource {
+    Auto,
+    Cc,
+    Codex,
+    OpenaiCompatible,
+    AnthropicCompatible,
+}
+
+impl CliImportSource {
+    fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cc => "cc",
+            Self::Codex => "codex",
+            Self::OpenaiCompatible => "openai_compatible",
+            Self::AnthropicCompatible => "anthropic_compatible",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliRelayAuthMode {
+    Default,
+    Bearer,
+    XApiKey,
+}
+
+impl CliRelayAuthMode {
+    fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x_api_key",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PoolCmd {
+    /// List subscription pools and account states (`GET /api/v1/pools`).
+    List,
+    /// Detect local Claude Code (`~/.claude`) and Codex (`~/.codex`) credentials on the server host.
+    DetectLocal,
+    /// Import cc, codex, OpenAI-compatible, or Anthropic-compatible subscriptions (`POST /api/v1/pools/import`).
+    Import {
+        #[arg(long, value_enum, default_value_t = CliImportSource::Auto)]
+        source: CliImportSource,
+        #[arg(long)]
+        pool_id: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        pool_name: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        /// Import directly from the server host's local ~/.claude or ~/.codex files.
+        #[arg(long)]
+        from_host_cli: bool,
+        /// Read raw JSON / .env / batch credential lines from a local file.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Single API key or OAuth access token.
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        refresh_token: Option<String>,
+        #[arg(long)]
+        account_id: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, value_enum)]
+        auth_mode: Option<CliRelayAuthMode>,
+        #[arg(long)]
+        egress_proxy_url: Option<String>,
+    },
+    /// Reset an account back to `Ready` (clears cooldowns and auth errors).
+    Reset {
+        pool_id: String,
+        account_id: String,
+    },
+    /// Manually drain / switch traffic away from an account.
+    SwitchAway {
+        pool_id: String,
+        account_id: String,
+    },
+    /// Delete an account from a subscription pool.
+    DeleteAccount {
+        pool_id: String,
+        account_id: String,
+    },
+    /// Delete a subscription pool.
+    DeletePool { pool_id: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1596,6 +1696,161 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                         Method::GET,
                         &["api", "v1", "hub", "effective"],
                         &q,
+                        None,
+                        true,
+                    )
+                    .await
+            }
+        },
+        CtlCommand::Pools { action } => match action {
+            PoolCmd::List => {
+                client
+                    .send_segments(Method::GET, &["api", "v1", "pools"], &[], None, true)
+                    .await
+            }
+            PoolCmd::DetectLocal => {
+                client
+                    .send_segments(
+                        Method::GET,
+                        &["api", "v1", "pools", "detect-local"],
+                        &[],
+                        None,
+                        true,
+                    )
+                    .await
+            }
+            PoolCmd::Import {
+                source,
+                pool_id,
+                provider,
+                pool_name,
+                label,
+                from_host_cli,
+                file,
+                api_key,
+                refresh_token,
+                account_id,
+                base_url,
+                auth_mode,
+                egress_proxy_url,
+            } => {
+                let payload = match file {
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
+                        format!("failed to read import file {}: {e}", path.display())
+                    })?),
+                    None => None,
+                };
+                let mut body = serde_json::Map::new();
+                body.insert("source".into(), json!(source.as_api_str()));
+                if let Some(v) = pool_id {
+                    body.insert("pool_id".into(), json!(v));
+                }
+                if let Some(v) = provider {
+                    body.insert("provider".into(), json!(v));
+                }
+                if let Some(v) = pool_name {
+                    body.insert("pool_name".into(), json!(v));
+                }
+                if let Some(v) = label {
+                    body.insert("label".into(), json!(v));
+                }
+                if *from_host_cli {
+                    body.insert("from_host_cli".into(), json!(true));
+                }
+                if let Some(v) = payload {
+                    body.insert("payload".into(), json!(v));
+                }
+                if let Some(v) = api_key {
+                    body.insert("api_key".into(), json!(v));
+                }
+                if let Some(v) = refresh_token {
+                    body.insert("refresh_token".into(), json!(v));
+                }
+                if let Some(v) = account_id {
+                    body.insert("account_id".into(), json!(v));
+                }
+                if let Some(v) = base_url {
+                    body.insert("upstream_base_url".into(), json!(v));
+                }
+                if let Some(m) = auth_mode {
+                    body.insert("auth_mode".into(), json!(m.as_api_str()));
+                }
+                if let Some(v) = egress_proxy_url {
+                    body.insert("egress_proxy_url".into(), json!(v));
+                }
+                client
+                    .send_segments(
+                        Method::POST,
+                        &["api", "v1", "pools", "import"],
+                        &[],
+                        Some(Value::Object(body)),
+                        true,
+                    )
+                    .await
+            }
+            PoolCmd::Reset {
+                pool_id,
+                account_id,
+            } => {
+                validate_path_segment("pool_id", pool_id)?;
+                validate_path_segment("account_id", account_id)?;
+                client
+                    .send_segments(
+                        Method::POST,
+                        &["api", "v1", "pools", pool_id, "accounts", account_id, "reset"],
+                        &[],
+                        None,
+                        true,
+                    )
+                    .await
+            }
+            PoolCmd::SwitchAway {
+                pool_id,
+                account_id,
+            } => {
+                validate_path_segment("pool_id", pool_id)?;
+                validate_path_segment("account_id", account_id)?;
+                client
+                    .send_segments(
+                        Method::POST,
+                        &[
+                            "api",
+                            "v1",
+                            "pools",
+                            pool_id,
+                            "accounts",
+                            account_id,
+                            "switch-away",
+                        ],
+                        &[],
+                        None,
+                        true,
+                    )
+                    .await
+            }
+            PoolCmd::DeleteAccount {
+                pool_id,
+                account_id,
+            } => {
+                validate_path_segment("pool_id", pool_id)?;
+                validate_path_segment("account_id", account_id)?;
+                client
+                    .send_segments(
+                        Method::DELETE,
+                        &["api", "v1", "pools", pool_id, "accounts", account_id],
+                        &[],
+                        None,
+                        true,
+                    )
+                    .await
+            }
+            PoolCmd::DeletePool { pool_id } => {
+                validate_path_segment("pool_id", pool_id)?;
+                client
+                    .send_segments(
+                        Method::DELETE,
+                        &["api", "v1", "pools", pool_id],
+                        &[],
                         None,
                         true,
                     )

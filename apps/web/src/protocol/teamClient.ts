@@ -18,6 +18,7 @@ import type { TeamTask } from "../generated/TeamTask";
 import { BoardClient } from "./boardClient";
 import { DiscussionsClient } from "./discussionsClient";
 import { FilesClient } from "./filesClient";
+import { PoolsClient } from "./poolsClient";
 import type { SessionSummary } from "./types";
 
 export type { CreateTeamInvite, PostTeamMessage, SaveTeamAssistant, SessionAccess, TeamAssistant,
@@ -39,6 +40,7 @@ export async function readJson<T>(response: Response): Promise<T> {
 export class TeamClient {
   readonly discussions: DiscussionsClient;
   readonly board: BoardClient;
+  readonly pools: PoolsClient;
   readonly files?: FilesClient;
 
   constructor(
@@ -48,6 +50,7 @@ export class TeamClient {
   ) {
     this.discussions = new DiscussionsClient(request);
     this.board = new BoardClient(request);
+    this.pools = new PoolsClient(request);
     if (serverUrl !== undefined && token !== undefined) {
       this.files = new FilesClient(serverUrl, token, request);
     }

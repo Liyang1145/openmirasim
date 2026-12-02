@@ -1306,6 +1306,117 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
       removeDirSafe(dataDir);
     }
   });
+
+  test("Owner can import cc, codex, OpenAI-compatible, and Anthropic-compatible subscriptions via UI", async ({
+    browser,
+  }) => {
+    test.setTimeout(90_000);
+    expect(fs.existsSync(SERVER_BIN)).toBe(true);
+    expect(fs.existsSync(path.join(STATIC_DIR, "index.html"))).toBe(true);
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "om-pools-e2e-"));
+    const port = await findFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const server = startServer(port, dataDir);
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+
+    try {
+      await waitForHealthz(baseUrl);
+      await page.goto(baseUrl);
+      await page.locator("#server-url").fill(baseUrl);
+      await page.locator("#auth-token").fill(TOKEN);
+      await page.locator("#connect-submit").click();
+      const teamBtn = page.getByRole("button", { name: "协作空间", exact: true });
+      const usageBtn = page.getByRole("button", { name: "用量与套餐", exact: true });
+      await expect(teamBtn.or(usageBtn).first()).toBeVisible({ timeout: 10_000 });
+      if (await teamBtn.isVisible()) await teamBtn.click();
+      await usageBtn.click();
+
+      // Subscription pool panel should auto-open its import card when no pools exist yet.
+      await expect(page.locator("#subscription-pools")).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator("#subscription-import-panel")).toBeVisible({ timeout: 10_000 });
+
+      // 1. Import Claude Code (cc) OAuth subscription
+      await page.locator("#import-tab-cc").click();
+      await page.locator("#import-label").fill("主力 Claude Max");
+      await page.locator("#import-api-key").fill("sk-ant-oat01-e2e-cc-token");
+      await page.locator("#import-refresh-token").fill("sk-ant-ort01-e2e-cc-refresh");
+      await page.locator("#confirm-import-subscription-btn").click();
+      await expect(page.locator("#subscription-pool-list")).toContainText("主力 Claude Max", {
+        timeout: 10_000,
+      });
+      await expect(page.locator("#subscription-pool-list")).toContainText("Claude Code OAuth");
+      await expect(page.locator("#subscription-pool-list")).toContainText("自动续期");
+
+      // 2. Import Codex OAuth subscription via pasted auth.json
+      const jwtPayload = Buffer.from(
+        JSON.stringify({
+          exp: 4_102_444_800,
+          "https://api.openai.com/auth": {
+            chatgpt_account_id: "acct-e2e-codex",
+            chatgpt_plan_type: "plus",
+          },
+        }),
+      ).toString("base64url");
+      const codexAuthJson = JSON.stringify({
+        auth_mode: "chatgpt",
+        tokens: {
+          access_token: `eyJhbGciOiJSUzI1NiJ9.${jwtPayload}.sig`,
+          refresh_token: "rt-e2e-codex",
+        },
+      });
+      await page.locator("#import-tab-codex").click();
+      await page.getByRole("button", { name: "粘贴 JSON / 批量导入", exact: true }).click();
+      await page.locator("#import-payload").fill(codexAuthJson);
+      await page.locator("#confirm-import-subscription-btn").click();
+      await expect(page.locator("#subscription-pool-list")).toContainText("Codex OAuth", {
+        timeout: 10_000,
+      });
+      await expect(page.locator("#subscription-pool-list")).toContainText("acct-e2e-codex");
+
+      // 3. Import OpenAI-compatible API relay
+      await page.locator("#import-tab-openai_compatible").click();
+      await page.getByRole("button", { name: "表单填写", exact: true }).click();
+      await page.locator("#import-label").fill("OpenAI 兼容中继");
+      await page.locator("#import-base-url").fill("https://relay-openai.example.com/v1");
+      await page.locator("#import-api-key").fill("sk-openai-relay-e2e");
+      await page.locator("#confirm-import-subscription-btn").click();
+      await expect(page.locator("#subscription-pool-list")).toContainText("OpenAI 兼容中继", {
+        timeout: 10_000,
+      });
+      await expect(page.locator("#subscription-pool-list")).toContainText(
+        "https://relay-openai.example.com/v1",
+      );
+
+      // 4. Import Anthropic-compatible API relay with Bearer auth header
+      await page.locator("#import-tab-anthropic_compatible").click();
+      await page.locator("#import-label").fill("Anthropic Bearer 中继");
+      await page.locator("#import-base-url").fill("https://relay-anthropic.example.com");
+      await page.locator("#import-auth-mode").selectOption("bearer");
+      await page.locator("#import-api-key").fill("sk-anth-bearer-e2e");
+      await page.locator("#confirm-import-subscription-btn").click();
+      await expect(page.locator("#subscription-pool-list")).toContainText("Anthropic Bearer 中继", {
+        timeout: 10_000,
+      });
+      await expect(page.locator("#subscription-pool-list")).toContainText("Bearer");
+
+      // Switch-away then reset on the first account
+      const firstRow = page.locator(".sub-account-row").first();
+      await firstRow.getByRole("button", { name: "切号", exact: true }).click();
+      await expect(firstRow).toContainText("排空中", { timeout: 10_000 });
+      await firstRow.getByRole("button", { name: "重置", exact: true }).click();
+      await expect(firstRow).toContainText("活跃中", { timeout: 10_000 });
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await ctx.close();
+      await stopServer(server);
+      removeDirSafe(dataDir);
+    }
+  });
 });
 
 

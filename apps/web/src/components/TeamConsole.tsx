@@ -712,7 +712,8 @@ export function TeamConsole({
                       宿主机密钥代理（W2-2 KeyProxy）
                     </div>
                     <div className="team-row-sub">
-                      真实上游 API Key 仅保留在宿主机代理进程中，沙箱内仅持有短期 ost_ 会话令牌。
+                      真实上游 API Key / OAuth 凭据仅保留在宿主机代理进程中，沙箱内仅持有短期 ost_ 会话令牌。
+                      可在「协作空间 → 用量与套餐」导入 Claude Code (cc)、Codex 及 OpenAI / Anthropic 兼容 API 订阅。
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

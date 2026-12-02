@@ -1,21 +1,20 @@
 //! Subscription pools (Phase 5A): several upstream accounts behind one provider.
 //!
-//! A space admin puts API keys (or external relay gateways) for one key-proxy provider
+//! A space owner puts API keys, OpenAI/Anthropic-compatible external relays, or imported
+//! Claude Code (`cc`) / Codex (`codex`) OAuth subscriptions for one key-proxy provider
 //! into an ordered pool. The host key proxy drains the accounts in order: it keeps using
 //! the first healthy account until the upstream rate-limits it (`429`/`529`), rejects
-//! its key (`401`/`403`), or reports usage above the pool's drain threshold, then moves
-//! on to the next one before any response byte reaches the agent. Exhausted and draining
-//! accounts come back on their own once their reset time passes. When every account is
-//! out, the pool's optional fallback pool (same space, same provider) takes over.
+//! its credential (`401`/`403`), or reports usage above the pool's drain threshold, then
+//! moves on to the next one before any response byte reaches the agent. Exhausted and
+//! draining accounts come back on their own once their reset time passes. When every
+//! account is out, the pool's optional fallback pool (same space, same provider) takes
+//! over.
 //!
-//! Only API keys and relays are supported. Consumer OAuth subscriptions (Claude Pro /
-//! Max, ChatGPT plans) are deliberately absent: their terms are per person, so sharing
-//! them across a team is not something the server should make easy.
-//!
-//! Secrets never appear in these types: requests carry them in, summaries never carry
-//! them out.
+//! Secrets never appear in response summaries: requests carry them in, summaries never
+//! carry them out.
 
 use crate::ids::{PoolAccountId, PoolId, SpaceId};
+use crate::proxy::ProviderInfo;
 use crate::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -96,9 +95,29 @@ pub enum SessionAffinity {
 pub enum PoolAccountKind {
     /// A provider API key, sent to the provider's own upstream.
     ApiKey,
-    /// A relay gateway with its own base URL and key (sent the way the provider kind
-    /// expects it).
+    /// An OpenAI- or Anthropic-compatible relay gateway with its own base URL and key.
     ExternalRelay,
+    /// A Claude Code (`cc`) OAuth subscription (`Bearer` + `anthropic-beta: oauth-2025-04-20`,
+    /// with optional automatic `refresh_token` rotation). Anthropic providers only.
+    ClaudeOauth,
+    /// A Codex (`codex`) ChatGPT OAuth subscription routed to
+    /// `https://chatgpt.com/backend-api/codex` (`Bearer` + `chatgpt-account-id`, with
+    /// optional automatic `refresh_token` rotation). OpenAI providers only.
+    CodexOauth,
+}
+
+/// How an `ExternalRelay` account sends its credential upstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RelayAuthMode {
+    /// Follow the provider's native header (`x-api-key` for Anthropic, `Authorization: Bearer` for OpenAI).
+    #[default]
+    Default,
+    /// Send `Authorization: Bearer <key>` (for Anthropic-compatible relays using `ANTHROPIC_AUTH_TOKEN`).
+    Bearer,
+    /// Send `x-api-key: <key>`.
+    XApiKey,
 }
 
 /// Routing state of an account. Times are unix milliseconds.
@@ -217,6 +236,21 @@ pub struct PoolAccountStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub last_used_at: Option<i64>,
+    /// Whether this OAuth account has a stored refresh token for automatic renewal.
+    #[serde(default)]
+    pub has_refresh_token: bool,
+    /// Access token expiry timestamp (unix milliseconds) for OAuth accounts, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub token_expires_at: Option<i64>,
+    /// Non-secret workspace/account UUID associated with a Codex OAuth subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub oauth_account_id: Option<String>,
+    /// Effective auth header mode for `ExternalRelay` accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_mode: Option<RelayAuthMode>,
 }
 
 /// A pool with its accounts, in priority order.
@@ -307,16 +341,32 @@ pub struct UpdatePoolRequest {
 pub struct AddPoolAccountRequest {
     pub label: String,
     pub kind: PoolAccountKind,
-    /// The upstream key. Encrypted before it is stored; never returned.
+    /// The upstream API key or OAuth access token. Encrypted before it is stored; never returned.
     pub api_key: String,
     /// Defaults to after the last account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub priority: Option<u32>,
-    /// Required for `ExternalRelay`, refused for `ApiKey`.
+    /// Required for `ExternalRelay`, refused for other account kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub upstream_base_url: Option<String>,
+    /// Optional auth header override for `ExternalRelay` accounts (`default`, `bearer`, `x_api_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_mode: Option<RelayAuthMode>,
+    /// Optional OAuth refresh token for `ClaudeOauth` / `CodexOauth`. Stored encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_token: Option<String>,
+    /// Optional OAuth access token expiry (unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expires_at: Option<i64>,
+    /// Optional ChatGPT/Codex workspace account UUID (`chatgpt-account-id` header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account_id: Option<String>,
     /// `http://`, `https://` or `socks5h://` proxy for this account's requests. Stored
     /// encrypted (it may hold proxy credentials).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -338,6 +388,10 @@ impl fmt::Debug for AddPoolAccountRequest {
             .field("api_key", &"<redacted>")
             .field("priority", &self.priority)
             .field("upstream_base_url", &self.upstream_base_url)
+            .field("auth_mode", &self.auth_mode)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
             .field("has_egress_proxy", &self.egress_proxy_url.is_some())
             .field("max_concurrency", &self.max_concurrency)
             .field("soft_limit_requests_5h", &self.soft_limit_requests_5h)
@@ -365,10 +419,26 @@ pub struct UpdatePoolAccountRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub clear_soft_limit: Option<bool>,
-    /// Replaces the key (and clears an `AuthFailed` state).
+    /// Replaces the API key or OAuth access token (and clears an `AuthFailed` state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub api_key: Option<String>,
+    /// Replaces the OAuth refresh token; an empty string removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_token: Option<String>,
+    /// Replaces the OAuth token expiry timestamp (unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expires_at: Option<i64>,
+    /// Replaces the ChatGPT/Codex account UUID; an empty string removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account_id: Option<String>,
+    /// Replaces the auth header mode for `ExternalRelay` accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_mode: Option<RelayAuthMode>,
     /// Replaces the egress proxy; an empty string removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -385,11 +455,176 @@ impl fmt::Debug for UpdatePoolAccountRequest {
             .field("clear_soft_limit", &self.clear_soft_limit)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .field("auth_mode", &self.auth_mode)
+            .field(
                 "egress_proxy_url",
                 &self.egress_proxy_url.as_ref().map(|_| "<redacted>"),
             )
             .finish()
     }
+}
+
+/// Source format when importing subscriptions via `POST /api/v1/pools/import`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SubscriptionImportSource {
+    /// Detect format automatically from JSON/env/token syntax.
+    #[default]
+    Auto,
+    /// Claude Code (`cc`): `~/.claude/.credentials.json`, `~/.claude/settings.json`, OAuth token, or Anthropic API key.
+    Cc,
+    /// Codex CLI (`codex`): `~/.codex/auth.json`, `~/.codex/config.toml`, ChatGPT OAuth token, or OpenAI API key.
+    Codex,
+    /// OpenAI-compatible API endpoint (`base_url` + `api_key`, single or batch).
+    OpenaiCompatible,
+    /// Anthropic-compatible API endpoint (`base_url` + `api_key` / `auth_token`, single or batch).
+    AnthropicCompatible,
+}
+
+/// Non-secret summary of a locally detected CLI subscription on the server host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HostSubscriptionCandidate {
+    pub source: SubscriptionImportSource,
+    pub provider: String,
+    pub kind: PoolAccountKind,
+    pub label: String,
+    pub origin_path: String,
+    pub masked_credential: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_mode: Option<RelayAuthMode>,
+    pub has_refresh_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plan_hint: Option<String>,
+}
+
+/// `GET /api/v1/pools/detect-local`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DetectHostSubscriptionsResponse {
+    pub candidates: Vec<HostSubscriptionCandidate>,
+}
+
+/// `POST /api/v1/pools/import`: imports one or more subscriptions from host CLI files,
+/// pasted JSON/env/batch text, or structured form fields, auto-creating the target pool
+/// when `pool_id` is omitted.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImportSubscriptionsRequest {
+    #[serde(default)]
+    pub source: SubscriptionImportSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pool_id: Option<PoolId>,
+    /// Target key-proxy provider (`anthropic`, `openai`, `deepseek`, `openrouter`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider: Option<String>,
+    /// Name used if a new pool is automatically created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pool_name: Option<String>,
+    /// Optional label override (or prefix for batch imports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
+    /// Import directly from the server host's local `~/.claude` or `~/.codex` files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from_host_cli: Option<bool>,
+    /// Raw pasted JSON (`.credentials.json`, `settings.json`, `auth.json`, JSON array),
+    /// `.env` lines, or newline-delimited credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub payload: Option<String>,
+    /// Structured single-account API key or OAuth access token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_mode: Option<RelayAuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub egress_proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub soft_limit_requests_5h: Option<u32>,
+}
+
+impl fmt::Debug for ImportSubscriptionsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportSubscriptionsRequest")
+            .field("source", &self.source)
+            .field("pool_id", &self.pool_id)
+            .field("provider", &self.provider)
+            .field("pool_name", &self.pool_name)
+            .field("label", &self.label)
+            .field("from_host_cli", &self.from_host_cli)
+            .field("has_payload", &self.payload.is_some())
+            .field("has_api_key", &self.api_key.is_some())
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .field("upstream_base_url", &self.upstream_base_url)
+            .field("auth_mode", &self.auth_mode)
+            .field("has_egress_proxy", &self.egress_proxy_url.is_some())
+            .finish()
+    }
+}
+
+/// Response from `POST /api/v1/pools/import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ImportSubscriptionsResponse {
+    pub pool: SubscriptionPoolDetail,
+    pub created_pool: bool,
+    pub imported_count: usize,
+    pub imported_account_ids: Vec<PoolAccountId>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// `GET /api/v1/pools`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ListPoolsResponse {
+    pub pools: Vec<SubscriptionPoolDetail>,
+    pub providers: Vec<ProviderInfo>,
+    pub pools_enabled: bool,
+    pub allow_private_upstreams: bool,
 }
 
 /// `PUT /pools/{id}/order`: every account of the pool, first to drain first.
@@ -455,12 +690,32 @@ pub fn validate_concurrency(n: u32) -> CoreResult<()> {
     Ok(())
 }
 
-/// Checks an upstream key: non-empty, printable ASCII without spaces (so it is always a
-/// valid header value).
+/// Checks an upstream key or OAuth token: non-empty, printable ASCII without spaces
+/// (so it is always a valid header value).
 pub fn validate_api_key(key: &str) -> CoreResult<()> {
-    if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+    if key.is_empty() || key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(CoreError::InvalidInput(
-            "api_key must be 1-4096 printable ASCII characters without spaces".into(),
+            "api_key must be 1-8192 printable ASCII characters without spaces".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks an optional OAuth refresh token: non-empty, printable ASCII without spaces.
+pub fn validate_refresh_token(token: &str) -> CoreResult<()> {
+    if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CoreError::InvalidInput(
+            "refresh_token must be 1-8192 printable ASCII characters without spaces".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks an optional ChatGPT/Codex workspace account identifier (header-safe ASCII).
+pub fn validate_account_id(id: &str) -> CoreResult<()> {
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CoreError::InvalidInput(
+            "account_id must be 1-128 printable ASCII characters without spaces".into(),
         ));
     }
     Ok(())
@@ -485,6 +740,18 @@ mod tests {
             serde_json::to_value(PoolStrategy::default()).unwrap(),
             "sequential_drain"
         );
+        assert_eq!(
+            serde_json::to_value(PoolAccountKind::ClaudeOauth).unwrap(),
+            "claude_oauth"
+        );
+        assert_eq!(
+            serde_json::to_value(PoolAccountKind::CodexOauth).unwrap(),
+            "codex_oauth"
+        );
+        assert_eq!(
+            serde_json::to_value(RelayAuthMode::Bearer).unwrap(),
+            "bearer"
+        );
     }
 
     #[test]
@@ -495,17 +762,38 @@ mod tests {
             api_key: "sk-secret".into(),
             priority: None,
             upstream_base_url: None,
+            auth_mode: None,
+            refresh_token: Some("rt-secret".into()),
+            expires_at: None,
+            account_id: Some("acct_1".into()),
             egress_proxy_url: Some("http://u:pw@proxy:3128".into()),
             max_concurrency: None,
             soft_limit_requests_5h: None,
         };
         let dbg = format!("{add:?}");
-        assert!(!dbg.contains("sk-secret") && !dbg.contains("pw@"), "{dbg}");
+        assert!(
+            !dbg.contains("sk-secret") && !dbg.contains("rt-secret") && !dbg.contains("pw@"),
+            "{dbg}"
+        );
         let upd = UpdatePoolAccountRequest {
             api_key: Some("sk-secret".into()),
+            refresh_token: Some("rt-secret".into()),
             ..Default::default()
         };
-        assert!(!format!("{upd:?}").contains("sk-secret"));
+        let udbg = format!("{upd:?}");
+        assert!(!udbg.contains("sk-secret") && !udbg.contains("rt-secret"));
+        let imp = ImportSubscriptionsRequest {
+            payload: Some("sk-super-secret".into()),
+            api_key: Some("sk-secret".into()),
+            refresh_token: Some("rt-secret".into()),
+            ..Default::default()
+        };
+        let idbg = format!("{imp:?}");
+        assert!(
+            !idbg.contains("sk-super-secret")
+                && !idbg.contains("sk-secret")
+                && !idbg.contains("rt-secret")
+        );
     }
 
     #[test]

@@ -518,6 +518,9 @@ impl LocalServer {
             // Desktop hosts (Windows/macOS or Linux without bubblewrap) allow direct sandbox;
             // sessions still pick bubblewrap automatically where it works.
             .env("OM_ALLOW_DIRECT_SANDBOX", "1")
+            // Allow local/LAN OpenAI/Anthropic-compatible relays (Ollama, vLLM, New-API) in
+            // personal desktop server mode; cloud metadata & link-local IPs remain blocked.
+            .env("OM_ALLOW_PRIVATE_RELAY_UPSTREAMS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

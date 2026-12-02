@@ -14,6 +14,7 @@ mod files;
 pub mod hub;
 mod issues;
 pub mod local_guard;
+mod pools;
 pub mod pty_ws;
 pub mod push;
 mod session_branches;
@@ -242,10 +243,11 @@ pub fn build_router_with_extensions(state: AppState, ext: ApiExtensions) -> Rout
         .merge(session_branches::routes())
         .merge(issues::routes())
         .merge(session_sharing::routes())
-        // Harnesses & key proxy providers (W1-4 / W2-2)
+        // Harnesses & key proxy providers (W1-4 / W2-2 / Phase 5A)
         .route("/harnesses", get(list_harnesses))
         .route("/harnesses/probe", get(probe_harnesses))
         .route("/providers", get(list_providers))
+        .merge(pools::routes())
         .merge(credits::routes())
         .merge(usage_dashboard::routes())
         // Workspaces (W1-2)
