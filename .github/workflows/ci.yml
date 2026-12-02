@@ -282,6 +282,23 @@ jobs:
             exit 1
           fi
 
+          # Reject incomplete upgrades before replacing the installed server.
+          INCOMPLETE="$WORK/incomplete"
+          mkdir -p "$INCOMPLETE/bin"
+          printf '#!/bin/sh\necho updated\n' > "$INCOMPLETE/bin/om-server"
+          chmod 0755 "$INCOMPLETE/bin/om-server"
+          for companion in gateway gui-bridge; do
+            if sudo bash scripts/install-systemd.sh --from-dir "$INCOMPLETE" \
+                --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --data-dir "$DATA_DIR" \
+                --unit-dir "$UNIT_DIR" --bin-link-dir "$BIN_LINK_DIR" \
+                --with-"$companion" --no-start > "$WORK/incomplete.log" 2>&1; then
+              echo "::error::Accepted an upgrade missing om-$companion"
+              exit 1
+            fi
+            grep -Fq "$INCOMPLETE/bin/om-$companion" "$WORK/incomplete.log"
+            cmp "$PREFIX/bin/om-server" "$BUNDLE/bin/om-server"
+          done
+
           # 5. Re-run with --allow-direct-sandbox: preserve custom server.env entries & test both
           #    in-place replacement (OM_ALLOW_DIRECT_SANDBOX=0 -> 1) and append (OM_ALLOW_DIRECT_SANDBOX_LAN=1)
           printf 'ANTHROPIC_API_KEY="sk-ci-custom-entry"\nOM_ALLOW_DIRECT_SANDBOX=0\n' | sudo tee -a "$CONFIG_DIR/server.env" >/dev/null

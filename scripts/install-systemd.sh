@@ -1052,18 +1052,38 @@ ensure_user_and_dirs() {
 }
 
 # ---------- Install Binaries & Web Assets ----------
-install_payload() {
-  local bins=(om-server om-cli)
+PAYLOAD_BINS=()
+resolve_payload_binaries() {
+  local candidates=(om-server om-cli)
   if [ "$WITH_GATEWAY" -eq 1 ] || [ -x "$RESOLVED_BIN_DIR/om-gateway" ]; then
-    bins+=(om-gateway)
+    candidates+=(om-gateway)
   fi
   if [ "$WITH_GUI_BRIDGE" -eq 1 ] || [ -x "$RESOLVED_BIN_DIR/om-gui-bridge" ]; then
-    bins+=(om-gui-bridge)
+    candidates+=(om-gui-bridge)
   fi
 
+  local bin src
+  for bin in "${candidates[@]}"; do
+    src="$RESOLVED_BIN_DIR/$bin"
+    # A dry run can describe a release or build that is not on disk yet.
+    if [ "$DRY_RUN" -eq 1 ] || { [ -f "$src" ] && [ -r "$src" ]; }; then
+      PAYLOAD_BINS+=("$bin")
+    elif [ "$bin" = "om-server" ]; then
+      die "Required binary missing or unreadable: $src"
+    elif [ "$bin" = "om-gateway" ] && [ "$WITH_GATEWAY" -eq 1 ]; then
+      die "Requested --with-gateway, but binary missing or unreadable: $src"
+    elif [ "$bin" = "om-gui-bridge" ] && [ "$WITH_GUI_BRIDGE" -eq 1 ]; then
+      die "Requested --with-gui-bridge, but binary missing or unreadable: $src"
+    else
+      warn "Optional binary missing or unreadable, skipping: $bin"
+    fi
+  done
+}
+
+install_payload() {
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[dry-run] Stop running OpenMirasim services (if upgrading)"
-    info "[dry-run] Install binaries from $RESOLVED_BIN_DIR to $PREFIX/bin: ${bins[*]}"
+    info "[dry-run] Install binaries from $RESOLVED_BIN_DIR to $PREFIX/bin: ${PAYLOAD_BINS[*]}"
     info "[dry-run] Symlink installed binaries into $BIN_LINK_DIR"
     if [ "$WITH_WEB" -eq 1 ]; then
       info "[dry-run] Sync Web UI static assets from ${RESOLVED_WEB_DIR:-<none>} to $PREFIX/web"
@@ -1086,20 +1106,8 @@ install_payload() {
 
   mkdir -p "$BIN_LINK_DIR"
   local bin
-  for bin in "${bins[@]}"; do
+  for bin in "${PAYLOAD_BINS[@]}"; do
     local src="$RESOLVED_BIN_DIR/$bin"
-    if [ ! -f "$src" ]; then
-      if [ "$bin" = "om-server" ]; then
-        die "Required binary missing: $src"
-      elif [ "$bin" = "om-gateway" ] && [ "$WITH_GATEWAY" -eq 1 ]; then
-        die "Requested --with-gateway, but binary missing: $src"
-      elif [ "$bin" = "om-gui-bridge" ] && [ "$WITH_GUI_BRIDGE" -eq 1 ]; then
-        die "Requested --with-gui-bridge, but binary missing: $src"
-      else
-        warn "Optional binary not present in bundle, skipping: $bin"
-        continue
-      fi
-    fi
     install -m 0755 -o root -g root "$src" "$PREFIX/bin/$bin"
     ln -sfn "$PREFIX/bin/$bin" "$BIN_LINK_DIR/$bin"
     ok "Installed $PREFIX/bin/$bin (linked at $BIN_LINK_DIR/$bin)"
@@ -1716,6 +1724,7 @@ case "$ACTION" in
     require_linux_systemd
     require_root
     resolve_source
+    resolve_payload_binaries
     ensure_user_and_dirs
     bwrap_ready=1
     if ! check_bwrap_readiness; then
