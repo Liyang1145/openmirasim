@@ -74,8 +74,21 @@ GUI_BRIDGE_UNIT="openmirasim-gui-bridge.service"
 
 TEMP_DIRS=()
 STOPPED_UNITS=()
+STAGED_WEB_DIR=""
+WEB_BACKUP_DIR=""
 
 cleanup() {
+  if [ -n "$WEB_BACKUP_DIR" ]; then
+    local previous="$WEB_BACKUP_DIR/web"
+    if [ -e "$previous" ] || [ -L "$previous" ]; then
+      if [[ ! -e "$PREFIX/web" && ! -L "$PREFIX/web" ]] && mv -T -- "$previous" "$PREFIX/web"; then
+        warn "Restored previous Web UI at $PREFIX/web"
+      else
+        warn "Previous Web UI retained at $previous"
+      fi
+    fi
+    rmdir -- "$WEB_BACKUP_DIR" 2>/dev/null || true
+  fi
   local d
   for d in "${TEMP_DIRS[@]:-}"; do
     if [ -n "$d" ] && [ -d "$d" ]; then
@@ -1081,6 +1094,30 @@ resolve_payload_binaries() {
   done
 }
 
+stage_web_assets() {
+  if [ "$DRY_RUN" -eq 1 ] || [ "$WITH_WEB" -eq 0 ]; then
+    return 0
+  fi
+  if [ -z "$RESOLVED_WEB_DIR" ]; then
+    warn "Web UI assets not found; om-server will run without OM_STATIC_DIR unless configured manually."
+    WITH_WEB=0
+    return 0
+  fi
+  if [[ "$RESOLVED_WEB_DIR" -ef "$PREFIX/web" ]]; then
+    [ -f "$PREFIX/web/index.html" ] || die "Installed Web UI is missing a usable index.html."
+    info "Using Web UI static assets already installed at $PREFIX/web"
+    return 0
+  fi
+
+  # Keep the same parent as the final tree for renames and relative symlinks.
+  STAGED_WEB_DIR="$(mktemp -d "$PREFIX/.web-stage.XXXXXX")"
+  TEMP_DIRS+=("$STAGED_WEB_DIR")
+  cp -a -- "$RESOLVED_WEB_DIR/." "$STAGED_WEB_DIR/"
+  chown -R root:root "$STAGED_WEB_DIR"
+  chmod -R a+rX "$STAGED_WEB_DIR"
+  [ -f "$STAGED_WEB_DIR/index.html" ] || die "Staged Web UI is missing a usable index.html."
+}
+
 install_payload() {
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[dry-run] Stop running OpenMirasim services (if upgrading)"
@@ -1114,18 +1151,22 @@ install_payload() {
     ok "Installed $PREFIX/bin/$bin (linked at $BIN_LINK_DIR/$bin)"
   done
 
-  if [ "$WITH_WEB" -eq 1 ]; then
-    if [ -n "$RESOLVED_WEB_DIR" ] && [ -f "$RESOLVED_WEB_DIR/index.html" ]; then
-      rm -rf "$PREFIX/web"
-      install -d -m 0755 -o root -g root "$PREFIX/web"
-      cp -a "$RESOLVED_WEB_DIR/." "$PREFIX/web/"
-      chown -R root:root "$PREFIX/web"
-      chmod -R a+rX "$PREFIX/web"
-      ok "Installed Web UI static assets to $PREFIX/web"
-    else
-      warn "Web UI assets not found; om-server will run without OM_STATIC_DIR unless configured manually."
-      WITH_WEB=0
+  if [ -n "$STAGED_WEB_DIR" ]; then
+    if [ -e "$PREFIX/web" ] || [ -L "$PREFIX/web" ]; then
+      WEB_BACKUP_DIR="$(mktemp -d "$PREFIX/.web-backup.XXXXXX")"
+      mv -T -- "$PREFIX/web" "$WEB_BACKUP_DIR/web"
     fi
+    mv -T -- "$STAGED_WEB_DIR" "$PREFIX/web"
+    # An absolute index symlink may have resolved through assets in the old tree.
+    if [ ! -f "$PREFIX/web/index.html" ]; then
+      mv -T -- "$PREFIX/web" "$STAGED_WEB_DIR"
+      die "Installed Web UI is missing a usable index.html."
+    fi
+    if [ -n "$WEB_BACKUP_DIR" ]; then
+      TEMP_DIRS+=("$WEB_BACKUP_DIR")
+      WEB_BACKUP_DIR=""
+    fi
+    ok "Installed Web UI static assets to $PREFIX/web"
   fi
 }
 
@@ -1731,6 +1772,7 @@ case "$ACTION" in
     if ! check_bwrap_readiness; then
       bwrap_ready=0
     fi
+    stage_web_assets
     install_payload
     write_configs_and_units
     skip_server_enable=0
