@@ -1,16 +1,17 @@
 /* OpenMirasim PWA Service Worker (W2-4): offline shell fallback + interactive Approval Web Push */
 
-const CACHE_NAME = "openmirasim-pwa-v1";
-const APP_SHELL = ["/", "/manifest.webmanifest", "/icons/icon.svg"];
+const CACHE_PREFIX = "openmirasim-pwa-";
+const shell = self.OPENMIRASIM_SHELL;
+const CACHE_NAME = shell && CACHE_PREFIX + shell.revision;
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
-      .catch(() => undefined)
-      .then(() => self.skipWaiting())
+  if (!shell) return;
+  // Install the matching HTML and assets together. A partial rollout keeps the
+  // previous worker and its complete shell available until the build is ready.
+  const requests = Object.entries(shell.files).map(([url, integrity]) =>
+    new Request(url, { cache: "reload", integrity })
   );
+  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(requests)));
 });
 
 self.addEventListener("activate", (event) => {
@@ -20,7 +21,7 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== CACHE_NAME)
+            .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME)
             .map((k) => caches.delete(k))
         )
       )
@@ -36,7 +37,7 @@ function asBoundedString(value, fallback, maxLen = 256) {
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  if (req.method !== "GET") return;
+  if (!shell || req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) {
     return;
@@ -45,23 +46,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (req.mode === "navigate") {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          const contentType = (res.headers.get("content-type") || "").toLowerCase();
-          if (res.ok && res.type === "basic" && contentType.includes("text/html")) {
-            const copy = res.clone();
-            caches
-              .open(CACHE_NAME)
-              .then((cache) => cache.put("/", copy))
-              .catch(() => undefined);
-          }
-          return res;
-        })
-        .catch(() =>
-          caches.match("/").then((cached) => cached || Response.error())
-        )
-    );
+    event.respondWith(fetch(req).catch(async () =>
+      (await caches.match("/", { cacheName: CACHE_NAME })) || Response.error()
+    ));
+  } else if (!url.search && url.pathname !== "/" && Object.hasOwn(shell.files, url.pathname)) {
+    // The browser can add Origin to module requests after HTML navigation. These
+    // allowlisted files were integrity-checked and have one representation.
+    event.respondWith(caches.match(req, { cacheName: CACHE_NAME, ignoreVary: true })
+      .then(cached => cached || fetch(req)));
   }
 });
 

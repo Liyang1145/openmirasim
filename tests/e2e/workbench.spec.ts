@@ -197,3 +197,29 @@ test("phones get the floating navigation, a chat thread and a floating composer"
   await expect(page.locator(".sidebar.open")).toBeVisible();
   await page.screenshot({ path: "test-results/mobile-chat.png" });
 });
+
+test("an installed workbench opens in a new offline tab and preserves other applications' caches", async ({ page, context }) => {
+  // Seed another cache on the origin before the workbench registers its worker.
+  await page.goto("/manifest.webmanifest");
+  await page.evaluate(async () => {
+    const cache = await caches.open("another-app");
+    await cache.put("/another-app/marker", new Response("retained"));
+  });
+  await page.goto("/");
+  await expect(page.locator("#connect-heading")).toHaveText("OpenMirasim");
+  const radius = await page.locator(".connect-card").evaluate(card => getComputedStyle(card).borderRadius);
+  expect(radius).not.toBe("0px");
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+  await page.close();
+
+  const offline = await context.newPage();
+  const network = await context.newCDPSession(offline);
+  await network.send("Network.enable");
+  await network.send("Network.setCacheDisabled", { cacheDisabled: true });
+  await context.setOffline(true);
+  await offline.goto("/#/chat");
+  await expect(offline.locator("#connect-heading")).toHaveText("OpenMirasim");
+  await expect(offline.locator(".connect-card")).toHaveCSS("border-radius", radius);
+  expect(await offline.evaluate(async () => (await caches.match("/another-app/marker"))?.text())).toBe("retained");
+});
