@@ -230,20 +230,11 @@ pub enum PoolCmd {
         egress_proxy_url: Option<String>,
     },
     /// Reset an account back to `Ready` (clears cooldowns and auth errors).
-    Reset {
-        pool_id: String,
-        account_id: String,
-    },
+    Reset { pool_id: String, account_id: String },
     /// Manually drain / switch traffic away from an account.
-    SwitchAway {
-        pool_id: String,
-        account_id: String,
-    },
+    SwitchAway { pool_id: String, account_id: String },
     /// Delete an account from a subscription pool.
-    DeleteAccount {
-        pool_id: String,
-        account_id: String,
-    },
+    DeleteAccount { pool_id: String, account_id: String },
     /// Delete a subscription pool.
     DeletePool { pool_id: String },
 }
@@ -1797,7 +1788,9 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                 client
                     .send_segments(
                         Method::POST,
-                        &["api", "v1", "pools", pool_id, "accounts", account_id, "reset"],
+                        &[
+                            "api", "v1", "pools", pool_id, "accounts", account_id, "reset",
+                        ],
                         &[],
                         None,
                         true,

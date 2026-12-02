@@ -85,10 +85,7 @@ impl CaptureServer {
         )
     }
 
-    async fn handle_upstream(
-        State(cap): State<Self>,
-        req: Request<Body>,
-    ) -> impl IntoResponse {
+    async fn handle_upstream(State(cap): State<Self>, req: Request<Body>) -> impl IntoResponse {
         let path = req.uri().path().to_owned();
         let mut hdrs = HashMap::new();
         for (k, v) in req.headers() {
@@ -267,7 +264,13 @@ impl PoolsFx {
         }
     }
 
-    async fn req(&self, token: &str, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    async fn req(
+        &self,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let mut builder = Request::builder()
             .method(method)
             .uri(uri)
@@ -322,11 +325,17 @@ async fn import_cc_oauth_rotates_token_and_forwards_bearer_with_oauth_beta() {
     assert_eq!(imported["created_pool"], true);
     assert_eq!(imported["imported_count"], 1);
     assert_eq!(imported["pool"]["pool"]["provider"], "anthropic");
-    assert_eq!(imported["pool"]["accounts"][0]["account"]["kind"], "claude_oauth");
+    assert_eq!(
+        imported["pool"]["accounts"][0]["account"]["kind"],
+        "claude_oauth"
+    );
     assert_eq!(imported["pool"]["accounts"][0]["has_refresh_token"], true);
 
     // Issue a session grant and call /p/anthropic/v1/messages via KeyProxy.
-    let grant = fx.proxy.grant_in_space(&SessionId::new(), &fx.space_id).unwrap();
+    let grant = fx
+        .proxy
+        .grant_in_space(&SessionId::new(), &fx.space_id)
+        .unwrap();
     assert!(grant.env.contains_key("ANTHROPIC_BASE_URL"));
     assert_eq!(grant.env["ANTHROPIC_API_KEY"], grant.token);
     // Unconfigured providers must NOT be injected into session env!
@@ -384,7 +393,10 @@ async fn import_codex_oauth_routes_to_codex_backend_with_account_id_and_401_refr
         .await;
     assert_eq!(status, StatusCode::CREATED, "import failed: {imported}");
     assert_eq!(imported["pool"]["pool"]["provider"], "openai");
-    assert_eq!(imported["pool"]["accounts"][0]["account"]["kind"], "codex_oauth");
+    assert_eq!(
+        imported["pool"]["accounts"][0]["account"]["kind"],
+        "codex_oauth"
+    );
     assert_eq!(
         imported["pool"]["accounts"][0]["oauth_account_id"],
         "acct-codex-123"
@@ -397,7 +409,10 @@ async fn import_codex_oauth_routes_to_codex_backend_with_account_id_and_401_refr
         .unwrap()
         .push(StatusCode::UNAUTHORIZED);
 
-    let grant = fx.proxy.grant_in_space(&SessionId::new(), &fx.space_id).unwrap();
+    let grant = fx
+        .proxy
+        .grant_in_space(&SessionId::new(), &fx.space_id)
+        .unwrap();
     assert_eq!(grant.env["OPENAI_API_KEY"], grant.token);
     assert_eq!(grant.env["CODEX_API_KEY"], grant.token);
 
@@ -450,7 +465,10 @@ async fn import_openai_and_anthropic_compatible_relays_and_enforce_rbac() {
     assert_eq!(status, StatusCode::CREATED, "{anth}");
     assert_eq!(anth["pool"]["accounts"][0]["auth_mode"], "bearer");
 
-    let grant = fx.proxy.grant_in_space(&SessionId::new(), &fx.space_id).unwrap();
+    let grant = fx
+        .proxy
+        .grant_in_space(&SessionId::new(), &fx.space_id)
+        .unwrap();
     let resp = fx
         .http
         .post(format!("{}/v1/messages", grant.env["ANTHROPIC_BASE_URL"]))
@@ -497,8 +515,12 @@ async fn import_openai_and_anthropic_compatible_relays_and_enforce_rbac() {
     assert_eq!(status, StatusCode::CREATED, "{oai}");
     assert_eq!(oai["imported_count"], 2);
     let pool_id = oai["pool"]["pool"]["id"].as_str().unwrap();
-    let acc_a = oai["pool"]["accounts"][0]["account"]["id"].as_str().unwrap();
-    let acc_b = oai["pool"]["accounts"][1]["account"]["id"].as_str().unwrap();
+    let acc_a = oai["pool"]["accounts"][0]["account"]["id"]
+        .as_str()
+        .unwrap();
+    let acc_b = oai["pool"]["accounts"][1]["account"]["id"]
+        .as_str()
+        .unwrap();
 
     // Reorder: B before A
     let (status, reordered) = fx

@@ -166,7 +166,9 @@ async fn update_account(
     if !current.accounts.iter().any(|a| a.account.id == account_id) {
         return Err(CoreError::NotFound(format!("pool account {account_id}")).into());
     }
-    let detail = router.update_account(&account_id, req, pool_auth(&p)).await?;
+    let detail = router
+        .update_account(&account_id, req, pool_auth(&p))
+        .await?;
     let _ = gw.team.touch_space(&p.space_id).await;
     Ok(Json(detail))
 }
@@ -197,7 +199,9 @@ async fn reorder_accounts(
 ) -> ApiResult<Json<SubscriptionPoolDetail>> {
     gw.auth.require(&p, Action::ManageSpace)?;
     let router = pool_router(&gw)?;
-    let detail = router.reorder(&PoolId::from(id), req, pool_auth(&p)).await?;
+    let detail = router
+        .reorder(&PoolId::from(id), req, pool_auth(&p))
+        .await?;
     let _ = gw.team.touch_space(&p.space_id).await;
     Ok(Json(detail))
 }
@@ -343,10 +347,9 @@ async fn import_subscriptions(
             .into());
         }
         if item.kind == PoolAccountKind::CodexOauth && target_provider == "anthropic" {
-            return Err(CoreError::InvalidInput(
-                "Codex OAuth 订阅必须导入到 openai 订阅池".into(),
-            )
-            .into());
+            return Err(
+                CoreError::InvalidInput("Codex OAuth 订阅必须导入到 openai 订阅池".into()).into(),
+            );
         }
         if item.provider != target_provider && req.provider.is_none() && req.pool_id.is_none() {
             return Err(CoreError::InvalidInput(format!(
@@ -423,12 +426,9 @@ async fn import_subscriptions(
             soft_limit_requests_5h: item.soft_limit_requests_5h.or(req.soft_limit_requests_5h),
         };
         latest_detail = router.add_account(&pool_id, add, pool_auth(&p)).await?;
-        if let Some(added) = latest_detail
-            .accounts
-            .iter()
-            .rev()
-            .find(|a| !before_ids.contains(&a.account.id) && !imported_account_ids.contains(&a.account.id))
-        {
+        if let Some(added) = latest_detail.accounts.iter().rev().find(|a| {
+            !before_ids.contains(&a.account.id) && !imported_account_ids.contains(&a.account.id)
+        }) {
             imported_account_ids.push(added.account.id.clone());
         }
     }
@@ -612,8 +612,7 @@ fn scan_codex_dir(dir: &FsPath, out: &mut Vec<DetectedHostSubscription>) {
         .and_then(|raw| extract_codex_toml_base_url(&raw));
     if let Ok(raw) = std::fs::read_to_string(&auth_path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some((acc, plan)) =
-            parse_codex_auth_json(&val, config_base_url.as_deref(), None)
+        && let Some((acc, plan)) = parse_codex_auth_json(&val, config_base_url.as_deref(), None)
     {
         let origin = auth_path.to_string_lossy().into_owned();
         out.push(DetectedHostSubscription {
@@ -1112,7 +1111,12 @@ fn parse_json_payload(
         let mut out = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
             let item_label = label_override.map(|l| format!("{l} #{}", i + 1));
-            out.push(parse_single_json_object(item, req, item_label.as_deref(), i + 1)?);
+            out.push(parse_single_json_object(
+                item,
+                req,
+                item_label.as_deref(),
+                i + 1,
+            )?);
         }
         return Ok(out);
     }
@@ -1124,7 +1128,12 @@ fn parse_json_payload(
         let mut out = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
             let item_label = label_override.map(|l| format!("{l} #{}", i + 1));
-            out.push(parse_single_json_object(item, req, item_label.as_deref(), i + 1)?);
+            out.push(parse_single_json_object(
+                item,
+                req,
+                item_label.as_deref(),
+                i + 1,
+            )?);
         }
         return Ok(out);
     }
@@ -1175,9 +1184,7 @@ fn parse_single_json_object(
         ],
     )
     .ok_or_else(|| {
-        CoreError::InvalidInput(format!(
-            "JSON 第 {idx} 项缺少 api_key / access_token 字段"
-        ))
+        CoreError::InvalidInput(format!("JSON 第 {idx} 项缺少 api_key / access_token 字段"))
     })?;
     let refresh_token = str_field(val, &["refresh_token", "refreshToken"]);
     let expires_at = i64_field(val, &["expires_at", "expiresAt"]);
@@ -1459,7 +1466,11 @@ fn parse_text_payload(
         let (provider, kind, effective_url) = match req.source {
             SubscriptionImportSource::Cc => {
                 if let Some(u) = line_url.filter(|u| !is_official_anthropic_url(u)) {
-                    ("anthropic".to_owned(), PoolAccountKind::ExternalRelay, Some(u))
+                    (
+                        "anthropic".to_owned(),
+                        PoolAccountKind::ExternalRelay,
+                        Some(u),
+                    )
                 } else if key.starts_with("sk-ant-oat") {
                     ("anthropic".to_owned(), PoolAccountKind::ClaudeOauth, None)
                 } else {

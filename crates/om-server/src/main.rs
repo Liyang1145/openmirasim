@@ -118,8 +118,8 @@ fn build_proxy_config_from_env() -> (ProxyConfig, bool) {
     let mut providers = Vec::new();
     let mut has_static_keys = false;
 
-    let anthropic_upstream = env_non_empty("ANTHROPIC_BASE_URL")
-        .unwrap_or_else(|| "https://api.anthropic.com".into());
+    let anthropic_upstream =
+        env_non_empty("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".into());
     if let Some(key) = env_non_empty("ANTHROPIC_API_KEY") {
         has_static_keys = true;
         providers.push(ProviderConfig::new(
@@ -174,13 +174,8 @@ fn build_proxy_config_from_env() -> (ProxyConfig, bool) {
     if let Some(key) = env_non_empty("OPENROUTER_API_KEY") {
         has_static_keys = true;
         providers.push(
-            ProviderConfig::new(
-                "openrouter",
-                ProviderKind::OpenAi,
-                openrouter_upstream,
-                key,
-            )
-            .with_env("OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"),
+            ProviderConfig::new("openrouter", ProviderKind::OpenAi, openrouter_upstream, key)
+                .with_env("OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"),
         );
     } else {
         providers.push(

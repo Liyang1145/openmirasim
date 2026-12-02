@@ -768,7 +768,11 @@ impl KeyProxy {
     /// Computes the agent environment variables for `space_id` using `token`.
     /// Only providers that have either a static host key or an enabled subscription pool in
     /// `space_id` are injected so unconfigured providers do not hijack a user's local CLI login.
-    pub fn env_for_space(&self, space_id: Option<&SpaceId>, token: &str) -> BTreeMap<String, String> {
+    pub fn env_for_space(
+        &self,
+        space_id: Option<&SpaceId>,
+        token: &str,
+    ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         for p in self.inner.providers.values() {
             let has_pool = self
@@ -781,7 +785,10 @@ impl KeyProxy {
                 continue;
             }
             let (base_env, key_env) = p.config.env_names();
-            env.insert(base_env, format!("http://{}/p/{}", self.inner.addr, p.config.id));
+            env.insert(
+                base_env,
+                format!("http://{}/p/{}", self.inner.addr, p.config.id),
+            );
             if p.config.kind == ProviderKind::OpenAi && key_env == "OPENAI_API_KEY" {
                 env.insert("CODEX_API_KEY".into(), token.to_owned());
             }
@@ -1468,12 +1475,12 @@ async fn forward_pooled(
         };
         excluded.insert(lease.account_id.clone());
         let base = lease.base.as_ref().unwrap_or(&t.provider.base);
-        let effective_rest = if lease.kind == om_core::subscription_pool::PoolAccountKind::CodexOauth
-        {
-            t.raw_rest.strip_prefix("v1/").unwrap_or(t.raw_rest)
-        } else {
-            t.raw_rest
-        };
+        let effective_rest =
+            if lease.kind == om_core::subscription_pool::PoolAccountKind::CodexOauth {
+                t.raw_rest.strip_prefix("v1/").unwrap_or(t.raw_rest)
+            } else {
+                t.raw_rest
+            };
         let Some(url) = upstream_url(base, effective_rest, t.query) else {
             settle_rejected(charge).await;
             return error(StatusCode::BAD_REQUEST, "path not allowed");

@@ -1389,7 +1389,9 @@ impl PoolRouter {
                 ));
             }
             (
-                PoolAccountKind::ApiKey | PoolAccountKind::ClaudeOauth | PoolAccountKind::CodexOauth,
+                PoolAccountKind::ApiKey
+                | PoolAccountKind::ClaudeOauth
+                | PoolAccountKind::CodexOauth,
                 Some(_),
             ) => {
                 return Err(CoreError::InvalidInput(
@@ -1397,7 +1399,9 @@ impl PoolRouter {
                 ));
             }
             (
-                PoolAccountKind::ApiKey | PoolAccountKind::ClaudeOauth | PoolAccountKind::CodexOauth,
+                PoolAccountKind::ApiKey
+                | PoolAccountKind::ClaudeOauth
+                | PoolAccountKind::CodexOauth,
                 None,
             ) => None,
         };
@@ -1553,8 +1557,11 @@ impl PoolRouter {
                 }
             }
             let auth_mode = if kind == PoolAccountKind::ExternalRelay {
-                req.auth_mode
-                    .unwrap_or_else(|| current.as_ref().map_or(RelayAuthMode::Default, |c| c.auth_mode))
+                req.auth_mode.unwrap_or_else(|| {
+                    current
+                        .as_ref()
+                        .map_or(RelayAuthMode::Default, |c| c.auth_mode)
+                })
             } else {
                 RelayAuthMode::Default
             };
@@ -1673,21 +1680,22 @@ impl PoolRouter {
                 .header("anthropic-beta", "oauth-2025-04-20")
                 .header(reqwest::header::USER_AGENT, "claude-code/2.0");
         }
+        let req_payload = serde_json::to_vec(&serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        }))
+        .map_err(|_| OAuthRefreshError::Transport)?;
         let resp = req_builder
-            .json(&serde_json::json!({
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-            }))
+            .body(req_payload)
             .send()
             .await
             .map_err(|_| OAuthRefreshError::Transport)?;
 
         let status = resp.status().as_u16();
-        let body = resp
-            .json::<serde_json::Value>()
-            .await
-            .unwrap_or(serde_json::Value::Null);
+        let raw_body = resp.bytes().await.unwrap_or_default();
+        let body: serde_json::Value =
+            serde_json::from_slice(&raw_body).unwrap_or(serde_json::Value::Null);
         if !(200..300).contains(&status) {
             return if matches!(status, 400 | 401 | 403) {
                 Err(OAuthRefreshError::Rejected(format!(
