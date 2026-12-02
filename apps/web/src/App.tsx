@@ -31,6 +31,7 @@ import { NewSessionModal } from "./components/NewSessionModal";
 import { SessionStream } from "./components/SessionStream";
 import { SessionBranches, type BranchTarget } from "./components/SessionBranches";
 import { subscribeSessionFeed } from "./components/sessionFeed";
+import { sessionDraft } from "./components/sessionDraft";
 import { SplitWorkbench } from "./components/SplitWorkbench";
 import { readSplitLayout, saveSplitLayout, sessionPreferenceKey, visibleSplitSessions } from "./components/splitLayout";
 import { sessionDisplayTitle, Sidebar } from "./components/Sidebar";
@@ -1462,6 +1463,7 @@ export function App() {
               {canPrompt ? (
                 <Composer
                   key={selectedSession.id}
+                  draft={sessionDraft(client, selectedSession.id)}
                   sessionTitle={sessionDisplayTitle(selectedSession)}
                   status={activeStatus}
                   disabled={
