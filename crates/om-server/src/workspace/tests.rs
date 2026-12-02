@@ -534,6 +534,51 @@ async fn reads_and_diffs_never_follow_links_or_block_on_fifos() {
 }
 
 #[tokio::test]
+async fn capped_git_paths_require_a_nul_terminator() {
+    let dir = tempfile::tempdir().unwrap();
+    sh_git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("app"), b"").unwrap();
+    std::fs::write(dir.path().join("apple"), b"").unwrap();
+    let git = Git::at(Path::new("git"), dir.path());
+    let args = ["ls-files", "-z", "--others"];
+
+    // The start of the second path happens to be a real filename too.
+    let (raw, truncated) = git.run_capped("ls-files", args, 7, &[]).await.unwrap();
+    assert!(truncated);
+    assert_eq!(raw, b"app\0app");
+    assert_eq!(split_z(&raw).collect::<Vec<_>>(), ["app"]);
+
+    let (raw, truncated) = git.run_capped("ls-files", args, 10, &[]).await.unwrap();
+    assert!(!truncated);
+    assert_eq!(split_z(&raw).collect::<Vec<_>>(), ["app", "apple"]);
+}
+
+#[tokio::test]
+async fn untracked_entry_limit_marks_only_incomplete_diffs() {
+    let mut f = fx().await;
+    Arc::make_mut(&mut f.mgr.config).max_entries = 1;
+    let ws = f
+        .mgr
+        .register(f.space.clone(), "app", &f.repo.to_string_lossy())
+        .await
+        .unwrap();
+    let (sid, info) = checkout(&f, &ws).await;
+    let root = Path::new(&info.path);
+    std::fs::write(root.join("first.txt"), "first line\n").unwrap();
+    let full = f.mgr.diff(&sid).await.unwrap();
+    assert!(!full.truncated);
+    assert_eq!(full.files.len(), 1);
+    assert_eq!(full.files[0].path, "first.txt");
+    assert!(full.patch.contains("+first line"));
+
+    std::fs::write(root.join("second.txt"), "second line\n").unwrap();
+    let partial = f.mgr.diff(&sid).await.unwrap();
+    assert!(partial.truncated);
+    assert_eq!(partial.files, full.files);
+    assert_eq!(partial.patch, full.patch);
+}
+
+#[tokio::test]
 async fn diff_truncation_is_reported_at_the_cap() {
     let tmp = tempfile::tempdir().unwrap();
     let f = fx().await;

@@ -49,7 +49,7 @@ pub struct WorkspaceConfig {
     pub max_patch_bytes: usize,
     /// Maximum size of a file returned by [`WorkspaceManager::read_file`].
     pub max_file_bytes: u64,
-    /// Maximum number of entries returned by [`WorkspaceManager::list_files`].
+    /// Maximum number of entries in a file listing, or of untracked files in a diff.
     pub max_entries: usize,
 }
 
@@ -731,12 +731,11 @@ impl WorkspaceManager {
             .max_entries
             .saturating_mul(1024)
             .clamp(1 << 20, 16 << 20);
-        let (names, _) = git
+        let (names, names_truncated) = git
             .run_capped("diff --name-status", &args, name_cap, &[])
             .await?;
-        let names = split_z(&names);
         let mut files = Vec::new();
-        let mut it = names.into_iter();
+        let mut it = split_z(&names);
         while let Some(status) = it.next() {
             let kind = match status.chars().next() {
                 Some('A') => FileChangeKind::Added,
@@ -766,9 +765,9 @@ impl WorkspaceManager {
         let mut args = vec!["diff"];
         args.extend(diff_opts);
         args.extend([base.as_str(), "--"]);
-        let (mut patch, mut truncated) = git.run_capped("diff", &args, max, &[]).await?;
+        let (mut patch, patch_truncated) = git.run_capped("diff", &args, max, &[]).await?;
 
-        let (untracked, _) = git
+        let (raw_untracked, untracked_truncated) = git
             .run_capped(
                 "ls-files",
                 ["ls-files", "-z", "--others", "--exclude-standard"],
@@ -776,10 +775,9 @@ impl WorkspaceManager {
                 &[],
             )
             .await?;
-        let untracked: Vec<String> = split_z(&untracked)
-            .into_iter()
-            .take(self.config.max_entries)
-            .collect();
+        let mut paths = split_z(&raw_untracked);
+        let untracked: Vec<_> = paths.by_ref().take(self.config.max_entries).collect();
+        let files_truncated = names_truncated || untracked_truncated || paths.next().is_some();
         let root = PathBuf::from(&wt.info.path);
         // Never invoke unsandboxed `git diff --no-index` on untracked paths (which follows
         // intermediate directory symlinks and can block on FIFOs). Read each file strictly
@@ -787,7 +785,7 @@ impl WorkspaceManager {
         let initial_len = patch.len();
         let (extra_patch, extra_truncated, extra_files) = tokio::task::spawn_blocking(move || {
             let mut out_patch = Vec::new();
-            let mut out_truncated = truncated;
+            let mut out_truncated = patch_truncated;
             let mut out_files = Vec::with_capacity(untracked.len());
             let mut used = initial_len;
             for path in untracked {
@@ -829,14 +827,13 @@ impl WorkspaceManager {
         .map_err(|e| CoreError::Workspace(format!("diff untracked task failed: {e}")))?;
 
         patch.extend_from_slice(&extra_patch);
-        truncated = extra_truncated;
         files.extend(extra_files);
 
         Ok(WorktreeDiff {
             base_commit: base,
             files,
             patch: String::from_utf8_lossy(&patch).into_owned(),
-            truncated,
+            truncated: files_truncated || extra_truncated,
         })
     }
 
@@ -879,7 +876,7 @@ impl WorkspaceManager {
                         &[],
                     )
                     .await?;
-                split_z(&raw)
+                split_z(&raw).collect()
             }
             Err(_) => {
                 let walk_root = root.clone();
