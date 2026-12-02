@@ -810,9 +810,9 @@ impl WorkspaceManager {
                         used = max;
                         out_truncated = true;
                     } else {
+                        // The binary marker is complete even if the file read hit its cap.
                         out_patch.extend_from_slice(&formatted);
                         used += formatted.len();
-                        out_truncated |= file_trunc;
                     }
                 }
                 out_files.push(FileChange {

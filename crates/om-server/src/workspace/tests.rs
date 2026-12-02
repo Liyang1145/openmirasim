@@ -579,6 +579,35 @@ async fn untracked_entry_limit_marks_only_incomplete_diffs() {
 }
 
 #[tokio::test]
+async fn large_untracked_binary_leaves_room_for_later_patches() {
+    let mut f = fx().await;
+    Arc::make_mut(&mut f.mgr.config).max_patch_bytes = 512;
+    let ws = f
+        .mgr
+        .register(f.space.clone(), "app", &f.repo.to_string_lossy())
+        .await
+        .unwrap();
+    let (sid, info) = checkout(&f, &ws).await;
+    let root = Path::new(&info.path);
+    std::fs::write(root.join("a.bin"), [0; 1024]).unwrap();
+    std::fs::write(root.join("b.txt"), "after binary\n").unwrap();
+
+    let diff = f.mgr.diff(&sid).await.unwrap();
+    assert!(
+        diff.patch
+            .contains("Binary files /dev/null and b/a.bin differ")
+    );
+    assert!(diff.patch.contains("+after binary\n"));
+    assert!(!diff.truncated);
+
+    std::fs::write(root.join("b.txt"), "long line\n".repeat(128)).unwrap();
+    let partial = f.mgr.diff(&sid).await.unwrap();
+    assert!(partial.truncated);
+    assert!(partial.patch.contains("+long line\n"));
+    assert_eq!(partial.patch.len(), 512);
+}
+
+#[tokio::test]
 async fn diff_truncation_is_reported_at_the_cap() {
     let tmp = tempfile::tempdir().unwrap();
     let f = fx().await;
