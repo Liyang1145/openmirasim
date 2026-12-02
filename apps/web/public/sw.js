@@ -3,15 +3,30 @@
 const CACHE_PREFIX = "openmirasim-pwa-";
 const shell = self.OPENMIRASIM_SHELL;
 const CACHE_NAME = shell && CACHE_PREFIX + shell.revision;
+let precaching;
+
+function cacheShell() {
+  if (!precaching) {
+    precaching = (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      // addAll commits the whole shell atomically, including the root document.
+      if (await cache.match("/")) return;
+      const signal = AbortSignal.timeout(30_000);
+      const requests = Object.entries(shell.files).map(([url, integrity]) =>
+        new Request(url, { cache: "reload", integrity, signal })
+      );
+      await cache.addAll(requests);
+    })().finally(() => { precaching = undefined; });
+  }
+  return precaching;
+}
 
 self.addEventListener("install", (event) => {
   if (!shell) return;
-  // Install the matching HTML and assets together. A partial rollout keeps the
-  // previous worker and its complete shell available until the build is ready.
-  const requests = Object.entries(shell.files).map(([url, integrity]) =>
-    new Request(url, { cache: "reload", integrity })
-  );
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(requests)));
+  // On an update, keep the active worker if the replacement shell fails. A
+  // first install can already serve push notifications while offline setup waits.
+  const updating = Boolean(self.registration.active);
+  event.waitUntil(cacheShell().catch(error => { if (updating) throw error; }));
 });
 
 self.addEventListener("activate", (event) => {
@@ -25,6 +40,7 @@ self.addEventListener("activate", (event) => {
             .map((k) => caches.delete(k))
         )
       )
+      .catch(() => undefined)
       .then(() => self.clients.claim())
   );
 });
@@ -46,13 +62,18 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (req.mode === "navigate") {
-    event.respondWith(fetch(req).catch(async () =>
-      (await caches.match("/", { cacheName: CACHE_NAME })) || Response.error()
+    const online = fetch(req);
+    event.waitUntil(online.then(response => {
+      if (response.ok) return cacheShell();
+    }).catch(() => undefined));
+    event.respondWith(online.catch(async () =>
+      (await caches.match("/", { cacheName: CACHE_NAME }).catch(() => undefined)) || Response.error()
     ));
   } else if (!url.search && url.pathname !== "/" && Object.hasOwn(shell.files, url.pathname)) {
     // The browser can add Origin to module requests after HTML navigation. These
     // allowlisted files were integrity-checked and have one representation.
     event.respondWith(caches.match(req, { cacheName: CACHE_NAME, ignoreVary: true })
+      .catch(() => undefined)
       .then(cached => cached || fetch(req)));
   }
 });

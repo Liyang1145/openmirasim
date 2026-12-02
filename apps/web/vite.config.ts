@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -8,28 +9,20 @@ function offlineShell(): Plugin {
     name: "openmirasim-offline-shell",
     apply: "build",
     enforce: "post",
-    async generateBundle(_, bundle) {
+    async writeBundle({ dir }, bundle) {
+      if (!dir) this.error("Missing the workbench output directory");
+      // Vite rewrites preload dependencies after user generateBundle hooks.
+      // Hash the bytes served by the deployment, including lazy chunks.
+      const assets = Object.keys(bundle).filter(path => path.startsWith("assets/") && !path.endsWith(".map")).sort();
       const files: Record<string, string> = {};
-      const add = (url: string, source: string | Uint8Array) => {
-        files[url] = "sha256-" + createHash("sha256").update(source).digest("base64");
-      };
-      const index = bundle["index.html"];
-      if (index?.type !== "asset") this.error("Missing the built workbench index.html");
-      add("/", index.source);
-      for (const file of Object.values(bundle)) {
-        if (file.fileName.startsWith("assets/") && !file.fileName.endsWith(".map")) {
-          add("/" + file.fileName, file.type === "chunk" ? file.code : file.source);
-        }
-      }
-      for (const path of ["manifest.webmanifest", "icons/icon.svg"]) {
-        add("/" + path, await readFile(new URL("./public/" + path, import.meta.url)));
+      for (const path of ["index.html", ...assets, "manifest.webmanifest", "icons/icon.svg"]) {
+        const bytes = await readFile(join(dir, path));
+        const url = path === "index.html" ? "/" : "/" + path;
+        files[url] = "sha256-" + createHash("sha256").update(bytes).digest("base64");
       }
       const revision = createHash("sha256").update(JSON.stringify(files)).digest("hex").slice(0, 16);
       const worker = await readFile(new URL("./public/sw.js", import.meta.url), "utf8");
-      this.emitFile({
-        type: "asset", fileName: "sw.js",
-        source: `self.OPENMIRASIM_SHELL = ${JSON.stringify({ revision, files })};\n${worker}`,
-      });
+      await writeFile(join(dir, "sw.js"), `self.OPENMIRASIM_SHELL = ${JSON.stringify({ revision, files })};\n${worker}`);
     },
   };
 }
