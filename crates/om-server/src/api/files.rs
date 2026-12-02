@@ -16,8 +16,10 @@ use om_core::ids::SessionId;
 use om_core::{CoreError, CoreResult, now_ms};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path as FsPath, PathBuf};
+use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 
 /// Hard maximum size for a single quick-transfer upload (50 MiB).
 pub(crate) const MAX_TRANSFER_FILE_BYTES: usize = 50 * 1024 * 1024;
@@ -791,7 +793,7 @@ async fn download_file(
     let files_root = files_root_for_db(db.path());
     let space_id = principal.space_id.0.clone();
     let rel_path = record.storage_rel_path.clone();
-    let bytes = tokio::task::spawn_blocking(move || -> CoreResult<Vec<u8>> {
+    let (file, len) = tokio::task::spawn_blocking(move || {
         let canon = resolve_contained_file(&files_root, &space_id, &rel_path)?;
         let file = std::fs::File::open(&canon).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -800,25 +802,24 @@ async fn download_file(
                 CoreError::Storage(format!("opening stored file: {e}"))
             }
         })?;
-        let cap = MAX_TRANSFER_FILE_BYTES as u64;
-        let mut buf = Vec::new();
-        file.take(cap.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|e| CoreError::Storage(format!("reading stored file: {e}")))?;
-        if buf.len() as u64 > cap {
+        let len = file
+            .metadata()
+            .map_err(|e| CoreError::Storage(format!("inspecting stored file: {e}")))?
+            .len();
+        if len > MAX_TRANSFER_FILE_BYTES as u64 {
             return Err(CoreError::Storage("stored file exceeds limit".into()));
         }
-        Ok(buf)
+        Ok((file, len))
     })
     .await
-    .map_err(|e| CoreError::Storage(format!("download read task failed: {e}")))??;
+    .map_err(|e| CoreError::Storage(format!("opening download failed: {e}")))??;
 
     db.increment_team_file_downloads(&principal.space_id, &record.id)
         .await?;
 
     let want_inline = matches!(query.inline.as_deref(), Some("1" | "true"));
     let safe_inline = is_safe_inline_mime(&record.content_type);
-    let inline = want_inline && safe_inline && record.size_bytes <= MAX_INLINE_PREVIEW_BYTES;
+    let inline = want_inline && safe_inline && len <= MAX_INLINE_PREVIEW_BYTES;
     let response_mime = if safe_inline {
         record.content_type.as_str()
     } else {
@@ -830,9 +831,7 @@ async fn download_file(
     let ct = HeaderValue::from_str(response_mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, ct);
-    if let Ok(len) = HeaderValue::from_str(&bytes.len().to_string()) {
-        headers.insert(header::CONTENT_LENGTH, len);
-    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     let disp = HeaderValue::from_str(&disposition)
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\""));
     headers.insert(header::CONTENT_DISPOSITION, disp);
@@ -844,7 +843,12 @@ async fn download_file(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
-    Ok((headers, Body::from(bytes)).into_response())
+    let reader = tokio::fs::File::from_std(file).take(len);
+    Ok((
+        headers,
+        Body::from_stream(ReaderStream::with_capacity(reader, 64 * 1024)),
+    )
+        .into_response())
 }
 
 async fn delete_file(
