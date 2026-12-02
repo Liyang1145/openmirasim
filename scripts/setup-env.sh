@@ -138,7 +138,7 @@ if command -v apt-get >/dev/null 2>&1; then
   fi
 fi
 
-# 3. Validate base toolchains (Rust >= 1.89, Node >= 22, pnpm >= 10).
+# 3. Validate base toolchains (Rust >= 1.89, Node >= 22, repository-pinned pnpm).
 version_ge() {
   [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
 }
@@ -163,13 +163,13 @@ if ! version_ge "$NODE_VER" "22.0.0"; then
   exit 1
 fi
 
-if ! command -v pnpm >/dev/null 2>&1; then
-  echo "ERROR: pnpm not found. Enable via 'corepack enable' or install pnpm >= 10." >&2
-  exit 1
-fi
-PNPM_VER="$(pnpm --version)"
-if ! version_ge "$PNPM_VER" "10.0.0"; then
-  echo "ERROR: pnpm >= 10.0.0 required, found $PNPM_VER." >&2
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PNPM_PACKAGE="$(cd "$REPO_ROOT" && node -p 'require("./package.json").packageManager.split("+")[0]')"
+if ! command -v pnpm >/dev/null 2>&1 ||
+   ! PNPM_VER="$(cd "$REPO_ROOT" && pnpm --version)" ||
+   [ "$PNPM_VER" != "${PNPM_PACKAGE#pnpm@}" ]; then
+  echo "ERROR: this checkout requires $PNPM_PACKAGE. Install it with 'npm install --global $PNPM_PACKAGE'." >&2
+  echo "If Corepack shims are active, run 'corepack disable pnpm' before installing." >&2
   exit 1
 fi
 
