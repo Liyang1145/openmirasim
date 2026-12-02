@@ -31,9 +31,11 @@ use tower::ServiceExt;
 const TEST_CREDENTIAL_KEY: &str =
     "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
 
+type SeenRequests = Vec<(String, HashMap<String, String>)>;
+
 #[derive(Clone, Default)]
 struct CaptureServer {
-    seen: Arc<Mutex<Vec<(String, HashMap<String, String>)>>>,
+    seen: Arc<Mutex<SeenRequests>>,
     next_status: Arc<Mutex<Vec<StatusCode>>>,
     refresh_calls: Arc<Mutex<Vec<Value>>>,
 }
@@ -105,7 +107,7 @@ impl CaptureServer {
         (status, axum::Json(json!({ "ok": status.is_success() })))
     }
 
-    fn take_seen(&self) -> Vec<(String, HashMap<String, String>)> {
+    fn take_seen(&self) -> SeenRequests {
         std::mem::take(&mut *self.seen.lock().unwrap())
     }
 }
@@ -141,7 +143,7 @@ struct PoolsFx {
 impl PoolsFx {
     async fn new() -> Self {
         let temp = TempDir::new().unwrap();
-        let db = Db::open(&temp.path().join("pools.db")).unwrap();
+        let db = Db::open(temp.path().join("pools.db")).unwrap();
         let space_id = db.ensure_space("default").await.unwrap();
         let auth = Auth::new(db.clone());
         let (owner, owner_issued) = auth
