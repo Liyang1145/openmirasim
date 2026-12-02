@@ -1,3 +1,6 @@
+#[path = "../../tests/support/symlink.rs"]
+mod symlink;
+
 use super::*;
 use std::process::Command;
 
@@ -197,11 +200,12 @@ async fn read_file_rejects_escapes() {
     assert_eq!(f.mgr.read_file(&a, "README.md").await.unwrap(), b"hello\n");
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret"), "s").unwrap();
-    std::os::unix::fs::symlink(outside.path().join("secret"), pa.join("link")).unwrap();
+    if symlink::file_link(&outside.path().join("secret"), &pa.join("link")) {
+        assert!(f.mgr.read_file(&a, "link").await.is_err());
+    }
     for bad in [
         "../repo/README.md",
         "/etc/passwd",
-        "link",
         "",
         "a/../README.md",
         ".git",
@@ -498,6 +502,7 @@ async fn removal_works_after_the_agent_wrecks_its_repository() {
     assert!(!gd.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn reads_and_diffs_never_follow_links_or_block_on_fifos() {
     let f = fx().await;
@@ -743,6 +748,7 @@ async fn sandboxed_agent_cannot_reach_the_repository_git_dir() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn diff_and_list_files_do_not_follow_intermediate_dir_symlinks() {
     let f = fx().await;
