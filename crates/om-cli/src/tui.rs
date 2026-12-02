@@ -12,7 +12,9 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures::{SinkExt, StreamExt};
-use om_core::api::{ClientMessage, ListSessionsResponse, ServerMessage, SubmitPromptRequest};
+use om_core::api::{
+    ApiErrorCode, ClientMessage, ListSessionsResponse, ServerMessage, SubmitPromptRequest,
+};
 use om_core::approval::{ApprovalDecision, ApprovalOptionKind};
 use om_core::auth::Principal;
 use om_core::content::{ContentBlock, Prompt};
@@ -88,6 +90,8 @@ pub struct PendingApprovalSummary {
 
 enum WatcherEvent {
     Session(Box<SessionEvent>),
+    Subscribed(u64),
+    HistoryReset,
     Status(String),
 }
 
@@ -158,6 +162,28 @@ impl TuiState {
         self.transcript.clear();
         self.pending_approvals.clear();
         self.last_seq = 0;
+    }
+
+    fn apply_watcher_event(&mut self, event: WatcherEvent) {
+        match event {
+            WatcherEvent::Session(ev) => self.apply_event(&ev),
+            WatcherEvent::Status(line) => self.status_line = line,
+            WatcherEvent::Subscribed(head_seq) => {
+                if let Some(session) = self.sessions.get_mut(self.selected) {
+                    session.head_seq = head_seq;
+                }
+                self.status_line =
+                    "事件流已连接 · j/k 切换 · i 发指令 · t 直连 PTY · q 退出".into();
+            }
+            WatcherEvent::HistoryReset => {
+                self.reset_stream_view();
+                if let Some(session) = self.sessions.get_mut(self.selected) {
+                    session.head_seq = 0;
+                    session.status = om_core::session::SessionStatus::Starting;
+                }
+                self.status_line = "服务端会话历史已回退，正在从头同步…".into();
+            }
+        }
     }
 
     fn push_line(&mut self, line: String) {
@@ -649,6 +675,14 @@ async fn submit_draft(state: &mut TuiState, http: &Client, base: &Url, token: &s
     }
 }
 
+fn subscribe_frame(session_id: &str, last_seq: u64) -> WsMessage {
+    let sub = ClientMessage::Subscribe {
+        session_id: session_id.into(),
+        last_seq,
+    };
+    WsMessage::Text(serde_json::to_string(&sub).unwrap().into())
+}
+
 fn spawn_event_watcher(
     base: Url,
     token: String,
@@ -701,30 +735,37 @@ fn spawn_event_watcher(
             }
 
             let mut fatal = false;
+            let mut subscribed = false;
             while let Some(frame_res) = ws.next().await {
                 let Ok(frame) = frame_res else {
                     break;
                 };
+                if matches!(frame, WsMessage::Close(_)) {
+                    // Tungstenite queued the reply to the peer's closing handshake.
+                    let _ = ws.flush().await;
+                    break;
+                }
                 if let WsMessage::Text(txt) = frame
                     && let Ok(msg) = serde_json::from_str::<ServerMessage>(&txt)
                 {
                     match msg {
                         ServerMessage::Welcome { .. } => {
-                            let sub = serde_json::to_string(&ClientMessage::Subscribe {
-                                session_id: session_id.clone().into(),
-                                last_seq,
-                            })
-                            .unwrap();
-                            if ws.send(WsMessage::Text(sub.into())).await.is_err() {
+                            if ws
+                                .send(subscribe_frame(&session_id, last_seq))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
-                        ServerMessage::Subscribed { .. } => {
-                            let _ = tx.send(WatcherEvent::Status(
-                                "事件流已同步 · j/k 切换 · i 发指令 · t 直连 PTY · q 退出".into(),
-                            ));
+                        ServerMessage::Subscribed {
+                            session_id: sid,
+                            head_seq,
+                        } if sid.as_str() == session_id => {
+                            subscribed = true;
+                            let _ = tx.send(WatcherEvent::Subscribed(head_seq));
                         }
-                        ServerMessage::Event { event } => {
+                        ServerMessage::Event { event } if subscribed => {
                             if event.session_id.as_str() == session_id {
                                 last_seq = last_seq.max(event.seq);
                                 if tx.send(WatcherEvent::Session(event)).is_err() {
@@ -734,16 +775,16 @@ fn spawn_event_watcher(
                         }
                         ServerMessage::Resync {
                             session_id: sid, ..
-                        } if sid.as_str() == session_id => {
+                        } if subscribed && sid.as_str() == session_id => {
+                            subscribed = false;
                             let _ = tx.send(WatcherEvent::Status(
                                 "检测到慢消费，正在按 last_seq 重新同步…".into(),
                             ));
-                            let sub = serde_json::to_string(&ClientMessage::Subscribe {
-                                session_id: session_id.clone().into(),
-                                last_seq,
-                            })
-                            .unwrap();
-                            if ws.send(WsMessage::Text(sub.into())).await.is_err() {
+                            if ws
+                                .send(subscribe_frame(&session_id, last_seq))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -755,6 +796,30 @@ fn spawn_event_watcher(
                                 .as_ref()
                                 .is_some_and(|sid| sid.as_str() != session_id)
                             {
+                                continue;
+                            }
+                            // Protocol v1 identifies this rejection with an explicit reset
+                            // instruction. Other invalid inputs must remain visible.
+                            if !subscribed
+                                && err_sid.is_some()
+                                && last_seq > 0
+                                && error.code == ApiErrorCode::InvalidInput
+                                && error.message.ends_with("; resubscribe from 0")
+                                && error.message.contains(&format!(
+                                    "last_seq {last_seq} is ahead of the session head "
+                                ))
+                            {
+                                last_seq = 0;
+                                if tx.send(WatcherEvent::HistoryReset).is_err() {
+                                    return;
+                                }
+                                if ws
+                                    .send(subscribe_frame(&session_id, last_seq))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                                 continue;
                             }
                             let code = format!("{:?}", error.code).to_lowercase();
@@ -1005,10 +1070,7 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
 
     let res = 'tui: loop {
         while let Ok(msg) = ev_rx.try_recv() {
-            match msg {
-                WatcherEvent::Session(ev) => state.apply_event(&ev),
-                WatcherEvent::Status(line) => state.status_line = line,
-            }
+            state.apply_watcher_event(msg);
         }
 
         if let Err(e) = guard.terminal.draw(|f| render_tui(f, &state)) {
@@ -1153,6 +1215,117 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn restored_history_resets_the_watcher_and_stream_view_once() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{WebSocketStream, accept_async};
+
+        async fn receive(ws: &mut WebSocketStream<TcpStream>) -> ClientMessage {
+            let frame = ws.next().await.unwrap().unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        async fn send(ws: &mut WebSocketStream<TcpStream>, frame: serde_json::Value) {
+            ws.send(WsMessage::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn connect(listener: &TcpListener, cursor: u64) -> WebSocketStream<TcpStream> {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            assert!(matches!(
+                receive(&mut ws).await,
+                ClientMessage::Hello { .. }
+            ));
+            send(
+                &mut ws,
+                json!({"type":"welcome","protocol_version":1,"server_version":"test"}),
+            )
+            .await;
+            assert!(
+                matches!(receive(&mut ws).await, ClientMessage::Subscribe { session_id, last_seq }
+                if session_id.as_str() == "s" && last_seq == cursor)
+            );
+            ws
+        }
+        let subscribed = |head| json!({"type": "subscribed", "session_id": "s", "head_seq": head});
+        let event = |seq, text| {
+            json!({
+                "type": "event",
+                "event": {
+                    "session_id": "s", "seq": seq, "ts": 0,
+                    "payload": {"type": "error", "message": text}
+                }
+            })
+        };
+        let invalid = |message| {
+            json!({
+                "type": "error", "session_id": "s",
+                "error": {"code": "invalid_input", "message": message}
+            })
+        };
+        let rejected =
+            "invalid input: last_seq 2 is ahead of the session head 1; resubscribe from 0";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut state = TuiState::new(base.as_str());
+        state.sessions.push(session("s"));
+        state.pending_approvals.push_back(PendingApprovalSummary {
+            id: "old".into(),
+            title: "old".into(),
+            allow_option: "y".into(),
+            allow_label: "y".into(),
+            reject_option: "n".into(),
+            reject_label: "n".into(),
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watcher = spawn_event_watcher(base, String::new(), "s".into(), tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ws = connect(&listener, 0).await;
+            send(&mut ws, subscribed(2)).await;
+            send(&mut ws, event(2, "old")).await;
+            while state.last_seq != 2 {
+                state.apply_watcher_event(rx.recv().await.unwrap());
+            }
+            ws.close(None).await.unwrap();
+
+            let mut ws = connect(&listener, 2).await;
+            send(
+                &mut ws,
+                invalid("unrelated input error; resubscribe from 0"),
+            )
+            .await;
+            while !state.status_line.contains("unrelated input error") {
+                state.apply_watcher_event(rx.recv().await.unwrap());
+            }
+            assert_eq!(state.last_seq, 2);
+            assert!(state.current_approval().is_some());
+            send(&mut ws, invalid(rejected)).await;
+            assert!(matches!(
+                receive(&mut ws).await,
+                ClientMessage::Subscribe { last_seq: 0, .. }
+            ));
+            send(&mut ws, invalid(rejected)).await;
+            send(&mut ws, event(2, "stale frame")).await;
+            send(&mut ws, subscribed(1)).await;
+            send(&mut ws, event(1, "restored")).await;
+            while state.last_seq != 1 {
+                state.apply_watcher_event(rx.recv().await.unwrap());
+            }
+            assert_eq!(state.transcript, ["[#1] [ERROR] restored"]);
+            assert!(state.current_approval().is_none());
+            assert_eq!(state.sessions[0].head_seq, 1);
+            send(&mut ws, json!({"type":"resync","session_id":"s"})).await;
+            assert!(matches!(
+                receive(&mut ws).await,
+                ClientMessage::Subscribe { last_seq: 1, .. }
+            ));
+        })
+        .await
+        .expect("watcher should recover and resume from the restored history");
+        watcher.abort();
     }
 
     #[test]
