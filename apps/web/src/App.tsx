@@ -40,7 +40,7 @@ import { hasJoinInProgress, invitationCode } from "./components/JoinSpace";
 import { SessionSharing, useSessionAccess } from "./components/SessionSharing";
 import { useTeamUpdates } from "./components/teamUpdates";
 import { TeamWorkspace, type WorkspaceEntry } from "./components/TeamWorkspace";
-import { TerminalView } from "./components/TerminalView";
+import { TerminalPanel } from "./components/TerminalPanel";
 import { WorktreeDrawer } from "./components/WorktreeDrawer";
 import {
   computeProfileId,
@@ -1440,7 +1440,7 @@ export function App() {
 
         {selectedSession ? (
           stageView === "terminal" ? (
-            <TerminalView
+            <TerminalPanel
               key={selectedSession.id + String(canPrompt)}
               sessionId={selectedSession.id}
               client={client}
