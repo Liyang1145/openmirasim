@@ -125,6 +125,14 @@ impl TuiState {
         self.sessions.get(self.selected)
     }
 
+    fn replace_sessions(&mut self, sessions: Vec<SessionSummary>) {
+        self.selected = self
+            .selected_session()
+            .and_then(|current| sessions.iter().position(|s| s.id == current.id))
+            .unwrap_or_else(|| self.selected.min(sessions.len().saturating_sub(1)));
+        self.sessions = sessions;
+    }
+
     pub fn current_approval(&self) -> Option<&PendingApprovalSummary> {
         self.pending_approvals.front()
     }
@@ -944,15 +952,13 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
 
     let mut guard = TerminalGuard::enter()?;
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WatcherEvent>();
-    let mut watcher: Option<tokio::task::JoinHandle<()>> = state.selected_session().map(|s| {
-        spawn_event_watcher(
-            base_url.clone(),
-            token.clone(),
-            s.id.to_string(),
-            ev_tx.clone(),
-        )
-    });
+    let subscribe = |session: Option<&SessionSummary>| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let watcher = session
+            .map(|s| spawn_event_watcher(base_url.clone(), token.clone(), s.id.to_string(), tx));
+        (watcher, rx)
+    };
+    let (mut watcher, mut ev_rx) = subscribe(state.selected_session());
 
     let res = 'tui: loop {
         while let Ok(msg) = ev_rx.try_recv() {
@@ -1035,49 +1041,17 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
                 continue;
             }
 
+            let previous_id = state.selected_session().map(|s| s.id.clone());
             match key.code {
                 KeyCode::Char('q') => break 'tui Ok(()),
-                KeyCode::Char('j') | KeyCode::Down => {
-                    state.select_next();
-                    if let Some(h) = watcher.take() {
-                        h.abort();
-                    }
-                    while ev_rx.try_recv().is_ok() {}
-                    state.reset_stream_view();
-                    if let Some(s) = state.selected_session() {
-                        watcher = Some(spawn_event_watcher(
-                            base_url.clone(),
-                            token.clone(),
-                            s.id.to_string(),
-                            ev_tx.clone(),
-                        ));
-                    }
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    state.select_prev();
-                    if let Some(h) = watcher.take() {
-                        h.abort();
-                    }
-                    while ev_rx.try_recv().is_ok() {}
-                    state.reset_stream_view();
-                    if let Some(s) = state.selected_session() {
-                        watcher = Some(spawn_event_watcher(
-                            base_url.clone(),
-                            token.clone(),
-                            s.id.to_string(),
-                            ev_tx.clone(),
-                        ));
-                    }
-                }
+                KeyCode::Char('j') | KeyCode::Down => state.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => state.select_prev(),
                 KeyCode::Char('i') => {
                     state.input_mode = true;
                 }
                 KeyCode::Char('r') => match fetch_sessions(&http, &base_url, &token).await {
                     Ok(list) => {
-                        state.sessions = list;
-                        if state.selected >= state.sessions.len() && !state.sessions.is_empty() {
-                            state.selected = state.sessions.len() - 1;
-                        }
+                        state.replace_sessions(list);
                         state.status_line = "已刷新会话列表".into();
                     }
                     Err(e) => {
@@ -1137,6 +1111,13 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
                 }
                 _ => {}
             }
+            if previous_id.as_ref() != state.selected_session().map(|s| &s.id) {
+                if let Some(h) = watcher.take() {
+                    h.abort();
+                }
+                state.reset_stream_view();
+                (watcher, ev_rx) = subscribe(state.selected_session());
+            }
         }
     };
 
@@ -1155,12 +1136,9 @@ mod tests {
     use om_core::session::{SessionConfig, SessionStatus};
     use ratatui::backend::TestBackend;
 
-    #[test]
-    fn ratatui_dashboard_renders_sessions_events_and_approval_banner() {
-        let mut state = TuiState::new("http://127.0.0.1:4939");
-        let sid = SessionId::from("sess-tui-1");
-        state.sessions.push(SessionSummary {
-            id: sid.clone(),
+    fn session(id: &str) -> SessionSummary {
+        SessionSummary {
+            id: SessionId::from(id),
             space_id: SpaceId::from("space-1"),
             config: SessionConfig {
                 harness_id: "opencode".into(),
@@ -1175,7 +1153,30 @@ mod tests {
             native_session_id: None,
             created_at: 0,
             updated_at: 0,
-        });
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_selected_id_or_selects_a_remaining_session() {
+        let mut state = TuiState::new("http://127.0.0.1:4939");
+        state.replace_sessions(vec![session("a"), session("b")]);
+        state.select_next();
+        state.replace_sessions(vec![session("b"), session("c"), session("a")]);
+        assert_eq!(state.selected_session().unwrap().id.as_str(), "b");
+        state.select_prev();
+        state.replace_sessions(vec![session("b"), session("c")]);
+        assert_eq!(state.selected_session().unwrap().id.as_str(), "c");
+        state.replace_sessions(vec![]);
+        assert!(state.selected_session().is_none());
+        state.replace_sessions(vec![session("d"), session("e")]);
+        assert_eq!(state.selected_session().unwrap().id.as_str(), "d");
+    }
+
+    #[test]
+    fn ratatui_dashboard_renders_sessions_events_and_approval_banner() {
+        let mut state = TuiState::new("http://127.0.0.1:4939");
+        let sid = SessionId::from("sess-tui-1");
+        state.sessions.push(session(sid.as_str()));
         state.apply_event(&SessionEvent {
             session_id: sid.clone(),
             seq: 1,
