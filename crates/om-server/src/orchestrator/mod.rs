@@ -184,9 +184,17 @@ impl Orchestrator {
         let sandbox = self.scoped_sandbox(id, config).await?;
         match &self.key_proxy {
             Some(proxy) => {
-                // Bound to the space so its subscription pools apply.
+                // Bound to the space so its subscription pools apply immediately and across turns.
                 let grant = proxy.grant_in_space(id, space)?;
-                Ok((Arc::new(ProxyEnvSandbox::new(sandbox, &grant)), Some(grant)))
+                Ok((
+                    Arc::new(ProxyEnvSandbox::live(
+                        sandbox,
+                        proxy.clone(),
+                        Some(space.clone()),
+                        &grant,
+                    )),
+                    Some(grant),
+                ))
             }
             None => Ok((sandbox, None)),
         }

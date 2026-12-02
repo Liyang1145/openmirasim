@@ -363,7 +363,7 @@ export function TeamWorkspace({ client, api, principal, harnesses, workspaces, s
           harnesses={harnesses} workspaces={workspaces} refresh={refresh} openChat={id => void openRoom(() => api.mira(id))} /></div>}
         {view === "agents" && <div className="team-page-scroll"><ExternalAgents key={principal.token_id} api={api} serverUrl={client.serverUrl}
           harnesses={harnesses} assistants={space.assistants} manage={manage} onManageAssistants={() => selectView("assistants")} /></div>}
-        {view === "usage" && <div className="team-page-scroll"><UsagePlans api={api} principal={principal} /></div>}
+        {view === "usage" && <div className="team-page-scroll"><UsagePlans api={api} principal={principal} revision={version} /></div>}
         {view === "invites" && manage && <div className="team-page-scroll"><TeamInvitations api={api} serverUrl={client.serverUrl} role={principal.role} revision={version} /></div>}
       </>}
       {navOpen && <button type="button" className="team-mobile-close btn btn-sm" onClick={() => setNavOpen(false)}><ArrowLeft size={14} />返回</button>}

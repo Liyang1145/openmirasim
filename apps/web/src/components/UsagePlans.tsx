@@ -8,6 +8,7 @@ import type { UsageModel } from "../generated/UsageModel";
 import type { UsageReport } from "../generated/UsageReport";
 import type { TeamClient } from "../protocol/teamClient";
 import type { Principal } from "../protocol/types";
+import { SubscriptionPoolsPanel } from "./SubscriptionPoolsPanel";
 import { DAY, calls, chartBuckets, number, recentDays, shortDate, startOfDay, tokens, type ChartMetric, type UsageRange } from "./usageView";
 import "./usage-plans.css";
 
@@ -23,15 +24,15 @@ const statusLabels: Record<CreditCallState, string> = {
 };
 const message = (error: unknown) => error instanceof Error ? error.message : "服务器未能返回用量";
 
-export default function UsagePlans({ api, principal, onBack }: {
-  api: TeamClient; principal?: Principal; onBack?: () => void;
+export default function UsagePlans({ api, principal, revision = 0, onBack }: {
+  api: TeamClient; principal?: Principal; revision?: number; onBack?: () => void;
 }) {
   const identity = JSON.stringify([principal?.space_id, principal?.member_id, principal?.role]);
   // Reset the selected member and the model menu with the authenticated identity.
-  return <UsageContent key={identity} api={api} principal={principal} onBack={onBack} />;
+  return <UsageContent key={identity} api={api} principal={principal} teamRevision={revision} onBack={onBack} />;
 }
 
-function UsageContent({ api, principal, onBack }: { api: TeamClient; principal?: Principal; onBack?: () => void }) {
+function UsageContent({ api, principal, teamRevision = 0, onBack }: { api: TeamClient; principal?: Principal; teamRevision?: number; onBack?: () => void }) {
   const [period, setPeriod] = useState<number | "custom">(7);
   const [range, setRange] = useState<UsageRange>(() => recentDays(7));
   const [draft, setDraft] = useState(range);
@@ -117,6 +118,7 @@ function UsageContent({ api, principal, onBack }: { api: TeamClient; principal?:
       <button className="btn btn-primary">应用日期</button>
     </form>}
     {failure && <div className="error-banner" role="alert">{failure} <button className="btn btn-sm" onClick={refresh}>重试</button></div>}
+    <SubscriptionPoolsPanel api={api} principal={principal} revision={teamRevision + revision} onChanged={refresh} />
     {!data && busy && <p className="usage-note" role="status">正在读取共享额度账本…</p>}
     {data && <>
       {!data.metering_enabled && <p className="usage-notice">当前服务器未启用共享计量。页面可查看此前已记入账本的调用。</p>}
@@ -182,7 +184,11 @@ function PlanList({ providers, asOf }: { providers: ProviderPlanStatus[]; asOf: 
     {providers.map(provider => <div className="usage-provider" key={provider.provider}>
       <div className="usage-provider-name"><strong>{provider.provider}</strong>
         <small>{provider.metered ? "共享计量" : "未纳入共享计量"}</small></div>
-      <p className="usage-single">账号轮换与冷却状态见订阅池设置</p>
+      <p className="usage-single">
+        <a href="#subscription-pools" style={{ color: "var(--accent-text)", textDecoration: "none" }}>
+          账号导入、轮换与冷却状态见上方「订阅池与账号导入」
+        </a>
+      </p>
     </div>)}
   </section>;
 }

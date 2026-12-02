@@ -7,7 +7,9 @@
 //! - `OM_OWNER_NAME`: display name for the initial bootstrapped `Owner` member (default `Owner`)
 //! - `OM_ALLOW_DIRECT_SANDBOX`: `1`/`true` to permit `SandboxMode::Direct` (refused unless `OM_BIND` is loopback)
 //! - `OM_REQUIRE_BWRAP`: `1`/`true` to fail startup if `bubblewrap` probing fails (default: fail when direct is disabled)
-//! - `OM_ENABLE_KEY_PROXY`: `1`/`true` to force-enable or `0`/`false` to disable loopback [`KeyProxy`] (default: auto-enabled whenever any upstream provider API key is detected in the environment)
+//! - `OM_ENABLE_KEY_PROXY`: `1`/`true` to enable or `0`/`false` to disable loopback [`KeyProxy`] (default: enabled with [`PoolRouter`] so subscription pools work out of the box)
+//! - `OM_CREDENTIAL_KEY`: optional 64-hex-char encryption key for subscription pool secrets (when unset, a `0600` `<OM_DATA_DIR>/credential.key` is auto-created)
+//! - `OM_ALLOW_PRIVATE_RELAY_UPSTREAMS`: `1`/`true` to allow loopback/RFC1918 LAN `http(s)` OpenAI/Anthropic-compatible relays (e.g. Ollama, vLLM, New-API); cloud metadata/link-local addresses remain blocked
 //! - `OM_MODEL_CREDIT_RATES_FILE`: optional JSON rates for the shared model credit pool (requires the key proxy)
 //! - `OM_CGROUPS`: optional cgroups v2 mode for `bwrap` (`user` or `system`)
 //! - `OM_MEMORY_MAX_MB` / `OM_CPU_QUOTA_PERCENT` / `OM_PIDS_MAX`: optional default sandbox resource limits when `OM_CGROUPS` is enabled
@@ -39,6 +41,8 @@ use om_server::harness::{
     load_external_acp_agents,
 };
 use om_server::orchestrator::{Orchestrator, OrchestratorConfig};
+use om_server::proxy::crypto::CredentialCipher;
+use om_server::proxy::pool::{PoolRouter, PoolRouterConfig};
 use om_server::proxy::{CreditRates, KeyProxy, ProviderConfig, ProxyConfig};
 use om_server::pty::{PtyConfig, PtyManager};
 use om_server::sandbox::{BwrapConfig, BwrapSandbox, CgroupMode};
@@ -110,51 +114,83 @@ fn resolve_static_dir() -> Option<PathBuf> {
     }
 }
 
-fn build_proxy_config_from_env() -> ProxyConfig {
+fn build_proxy_config_from_env() -> (ProxyConfig, bool) {
     let mut providers = Vec::new();
+    let mut has_static_keys = false;
+
+    let anthropic_upstream =
+        env_non_empty("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".into());
     if let Some(key) = env_non_empty("ANTHROPIC_API_KEY") {
-        let upstream = env_non_empty("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|| "https://api.anthropic.com".into());
+        has_static_keys = true;
         providers.push(ProviderConfig::new(
             "anthropic",
             ProviderKind::Anthropic,
-            upstream,
+            anthropic_upstream,
             key,
         ));
+    } else {
+        providers.push(ProviderConfig::pooled(
+            "anthropic",
+            ProviderKind::Anthropic,
+            anthropic_upstream,
+        ));
     }
+
+    let openai_upstream =
+        env_non_empty("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".into());
     if let Some(key) = env_non_empty("OPENAI_API_KEY") {
-        let upstream =
-            env_non_empty("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".into());
+        has_static_keys = true;
         providers.push(ProviderConfig::new(
             "openai",
             ProviderKind::OpenAi,
-            upstream,
+            openai_upstream,
             key,
         ));
+    } else {
+        providers.push(ProviderConfig::pooled(
+            "openai",
+            ProviderKind::OpenAi,
+            openai_upstream,
+        ));
     }
+
+    let deepseek_upstream =
+        env_non_empty("DEEPSEEK_BASE_URL").unwrap_or_else(|| "https://api.deepseek.com".into());
     if let Some(key) = env_non_empty("DEEPSEEK_API_KEY") {
-        let upstream =
-            env_non_empty("DEEPSEEK_BASE_URL").unwrap_or_else(|| "https://api.deepseek.com".into());
+        has_static_keys = true;
         providers.push(
-            ProviderConfig::new("deepseek", ProviderKind::OpenAi, upstream, key)
+            ProviderConfig::new("deepseek", ProviderKind::OpenAi, deepseek_upstream, key)
+                .with_env("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"),
+        );
+    } else {
+        providers.push(
+            ProviderConfig::pooled("deepseek", ProviderKind::OpenAi, deepseek_upstream)
                 .with_env("DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"),
         );
     }
+
+    let openrouter_upstream = env_non_empty("OPENROUTER_BASE_URL")
+        .unwrap_or_else(|| "https://openrouter.ai/api/v1".into());
     if let Some(key) = env_non_empty("OPENROUTER_API_KEY") {
+        has_static_keys = true;
         providers.push(
-            ProviderConfig::new(
-                "openrouter",
-                ProviderKind::OpenAi,
-                "https://openrouter.ai/api/v1",
-                key,
-            )
-            .with_env("OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"),
+            ProviderConfig::new("openrouter", ProviderKind::OpenAi, openrouter_upstream, key)
+                .with_env("OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"),
+        );
+    } else {
+        providers.push(
+            ProviderConfig::pooled("openrouter", ProviderKind::OpenAi, openrouter_upstream)
+                .with_env("OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"),
         );
     }
-    ProxyConfig {
-        providers,
-        ..Default::default()
-    }
+
+    (
+        ProxyConfig {
+            providers,
+            ..Default::default()
+        },
+        has_static_keys,
+    )
 }
 
 fn build_bwrap_config_from_env() -> Result<BwrapConfig, String> {
@@ -288,10 +324,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let workspaces = WorkspaceManager::new(db.clone(), WorkspaceConfig::new(&data_dir))?;
 
-    // Auto-enable loopback KeyProxy whenever any upstream provider API key is present in the
-    // environment so raw upstream secrets never enter agent subprocesses by default.
-    let proxy_cfg = build_proxy_config_from_env();
-    let has_upstream_keys = !proxy_cfg.providers.is_empty();
+    // Enable loopback KeyProxy + PoolRouter by default so subscription pools (Claude Code,
+    // Codex, OpenAI/Anthropic-compatible relays, API keys) work out of the box without raw
+    // upstream credentials entering agent subprocesses.
+    let (proxy_cfg, has_upstream_keys) = build_proxy_config_from_env();
     let credit_rates = env_non_empty("OM_MODEL_CREDIT_RATES_FILE")
         .map(|path| -> Result<CreditRates, Box<dyn std::error::Error>> {
             let contents = std::fs::read(path)?;
@@ -315,17 +351,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             false
         }
-        None => {
-            if has_upstream_keys {
-                tracing::info!(
-                    providers = proxy_cfg.providers.len(),
-                    "detected upstream provider API keys; enabling loopback KeyProxy automatically"
-                );
-                true
-            } else {
-                false
-            }
-        }
+        None => true,
     };
 
     if credit_rates.is_some() && !enable_key_proxy {
@@ -336,12 +362,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut proxy_task = None;
     let key_proxy = if enable_key_proxy {
-        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let (proxy, task) = if let Some(rates) = credit_rates {
-            KeyProxy::start_with_credit_pool(proxy_cfg, loopback, db.clone(), rates).await?
-        } else {
-            KeyProxy::start(proxy_cfg, loopback).await?
+        let cipher = CredentialCipher::load_or_create_in_dir(&data_dir)?;
+        let provider_kinds: Vec<(String, ProviderKind)> = proxy_cfg
+            .providers
+            .iter()
+            .map(|p| (p.id.clone(), p.kind))
+            .collect();
+        let pool_cfg = PoolRouterConfig {
+            allow_private_upstreams: env_flag("OM_ALLOW_PRIVATE_RELAY_UPSTREAMS"),
+            ..Default::default()
         };
+        let pool_router =
+            PoolRouter::load_with_kinds(db.clone(), cipher, pool_cfg, provider_kinds).await?;
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let credit = credit_rates.map(|rates| (db.clone(), rates));
+        let (proxy, task) =
+            KeyProxy::start_full(proxy_cfg, loopback, Some(pool_router), credit).await?;
         proxy_task = Some(task);
         Some(proxy)
     } else {

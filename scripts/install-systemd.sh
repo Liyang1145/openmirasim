@@ -1215,7 +1215,14 @@ render_server_env() {
   fi
 
   lines+=("")
-  lines+=("# Optional upstream LLM provider keys (loopback KeyProxy auto-enables when set):")
+  lines+=("# Subscription pools (Claude Code, Codex, OpenAI/Anthropic-compatible APIs) are enabled")
+  lines+=("# by default via loopback KeyProxy; credentials are encrypted using OM_CREDENTIAL_KEY")
+  lines+=("# or an auto-generated 0600 key at $DATA_DIR/credential.key.")
+  lines+=("# OM_CREDENTIAL_KEY=")
+  lines+=("# Allow local/LAN HTTP OpenAI/Anthropic-compatible relays (Ollama, vLLM, New-API):")
+  lines+=("# OM_ALLOW_PRIVATE_RELAY_UPSTREAMS=1")
+  lines+=("")
+  lines+=("# Optional static upstream LLM provider keys (subscription pools override per-space):")
   lines+=("# ANTHROPIC_API_KEY=")
   lines+=("# OPENAI_API_KEY=")
   lines+=("# DEEPSEEK_API_KEY=")
