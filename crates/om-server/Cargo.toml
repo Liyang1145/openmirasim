@@ -2,7 +2,8 @@
 name = "om-server"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The SQLite driver in Cargo.lock requires Rust 1.89.
+rust-version = "1.89"
 license.workspace = true
 description = "Linux bare-metal central server for OpenMirasim"
 

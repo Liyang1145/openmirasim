@@ -138,18 +138,18 @@ if command -v apt-get >/dev/null 2>&1; then
   fi
 fi
 
-# 3. Validate base toolchains (Rust >= 1.85, Node >= 22, pnpm >= 10).
+# 3. Validate base toolchains (Rust >= 1.89, Node >= 22, pnpm >= 10).
 version_ge() {
   [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
 }
 
 if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
-  echo "ERROR: rustc/cargo not found. Install Rust via https://rustup.rs/ (MSRV 1.85)." >&2
+  echo "ERROR: rustc/cargo not found. Install Rust via https://rustup.rs/ (MSRV 1.89)." >&2
   exit 1
 fi
 RUST_VER="$(rustc --version | awk '{print $2}' | cut -d- -f1)"
-if ! version_ge "$RUST_VER" "1.85.0"; then
-  echo "ERROR: Rust >= 1.85.0 required, found $RUST_VER (run: rustup update stable)." >&2
+if ! version_ge "$RUST_VER" "1.89.0"; then
+  echo "ERROR: Rust >= 1.89.0 required, found $RUST_VER (run: rustup update stable)." >&2
   exit 1
 fi
 
