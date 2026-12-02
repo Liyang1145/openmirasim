@@ -230,8 +230,35 @@ async fn shutdown_signal() {
     }
 }
 
+const HELP: &str = "\
+OpenMirasim central server
+
+Usage: om-server [OPTIONS]
+
+Run without arguments to start the server. Configure the service through environment variables.
+
+Options:
+  -h, --help       Print help
+  -V, --version    Print version
+
+Environment:
+  OM_BIND          Listening address (default: 127.0.0.1:4939)
+  OM_DATA_DIR      Data directory (default: ./data)";
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(arg) = std::env::args_os().nth(1) else {
+        return serve();
+    };
+    match arg.to_str() {
+        Some("-h" | "--help") => println!("{HELP}"),
+        Some("-V" | "--version") => println!("om-server {}", env!("CARGO_PKG_VERSION")),
+        _ => return Err("unknown argument. Run `om-server --help` for usage.".into()),
+    }
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
