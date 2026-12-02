@@ -12,11 +12,12 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures::{SinkExt, StreamExt};
-use om_core::api::{ClientMessage, ListSessionsResponse, ServerMessage};
+use om_core::api::{ClientMessage, ListSessionsResponse, ServerMessage, SubmitPromptRequest};
 use om_core::approval::{ApprovalDecision, ApprovalOptionKind};
 use om_core::auth::Principal;
 use om_core::content::{ContentBlock, Prompt};
 use om_core::event::{EventPayload, SessionEvent};
+use om_core::queue::SubmitMode;
 use om_core::session::SessionSummary;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -606,6 +607,48 @@ async fn fetch_sessions(
     Ok(parsed.sessions)
 }
 
+async fn submit_draft(state: &mut TuiState, http: &Client, base: &Url, token: &str) {
+    let text = state.input_buffer.trim();
+    if text.is_empty() {
+        state.input_buffer.clear();
+        state.input_mode = false;
+        return;
+    }
+    let Some(session) = state.selected_session() else {
+        state.status_line = "暂无会话，草稿已保留 · Esc 退出输入后可按 r 刷新".into();
+        return;
+    };
+    let url = match validate_id("session_id", session.id.as_str())
+        .and_then(|sid| build_http_url(base, &["api", "v1", "sessions", sid, "prompts"]))
+    {
+        Ok(url) => url,
+        Err(e) => {
+            state.status_line = format!("无效会话 ID: {e}");
+            return;
+        }
+    };
+    let body = SubmitPromptRequest {
+        prompt: Prompt::text(text),
+        mode: Some(SubmitMode::Queue),
+    };
+    let result = http
+        .post(url)
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(&body).unwrap())
+        .send()
+        .await;
+    match result {
+        Ok(r) if r.status().is_success() => {
+            state.input_buffer.clear();
+            state.input_mode = false;
+            state.status_line = "指令已发送".into();
+        }
+        Ok(r) => state.status_line = format!("发送失败: HTTP {}，草稿已保留", r.status()),
+        Err(e) => state.status_line = format!("发送失败: {e}，草稿已保留"),
+    }
+}
+
 fn spawn_event_watcher(
     base: Url,
     token: String,
@@ -991,51 +1034,7 @@ pub async fn run(args: TuiArgs) -> Result<(), String> {
                     KeyCode::Char(c) => {
                         state.input_buffer.push(c);
                     }
-                    KeyCode::Enter => {
-                        let prompt_text = state.input_buffer.trim().to_string();
-                        state.input_buffer.clear();
-                        state.input_mode = false;
-                        if !prompt_text.is_empty()
-                            && let Some(sid) = state.selected_session().map(|s| s.id.to_string())
-                        {
-                            match validate_id("session_id", &sid).and_then(|valid_sid| {
-                                build_http_url(
-                                    &base_url,
-                                    &["api", "v1", "sessions", valid_sid, "prompts"],
-                                )
-                            }) {
-                                Ok(url) => {
-                                    let body = serde_json::to_vec(&json!({
-                                        "prompt": Prompt::text(prompt_text),
-                                        "mode": "queue",
-                                    }))
-                                    .unwrap();
-                                    match http
-                                        .post(url)
-                                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                                        .header(CONTENT_TYPE, "application/json")
-                                        .body(body)
-                                        .send()
-                                        .await
-                                    {
-                                        Ok(r) if r.status().is_success() => {
-                                            state.status_line = "指令已发送".into();
-                                        }
-                                        Ok(r) => {
-                                            state.status_line =
-                                                format!("发送失败: HTTP {}", r.status());
-                                        }
-                                        Err(e) => {
-                                            state.status_line = format!("发送失败: {e}");
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    state.status_line = format!("无效会话 ID: {e}");
-                                }
-                            }
-                        }
-                    }
+                    KeyCode::Enter => submit_draft(&mut state, &http, &base_url, &token).await,
                     _ => {}
                 }
                 continue;
@@ -1170,6 +1169,48 @@ mod tests {
         assert!(state.selected_session().is_none());
         state.replace_sessions(vec![session("d"), session("e")]);
         assert_eq!(state.selected_session().unwrap().id.as_str(), "d");
+    }
+
+    #[tokio::test]
+    async fn keeps_the_draft_until_submission_succeeds() {
+        use axum::http::StatusCode;
+        use axum::{Json, Router, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let route = post(move |Json(request): Json<SubmitPromptRequest>| {
+            let attempts = attempts.clone();
+            async move {
+                assert_eq!(request.prompt, Prompt::text("retry me"));
+                assert_eq!(request.mode, Some(SubmitMode::Queue));
+                match attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::ACCEPTED,
+                }
+            }
+        });
+        let app = Router::new().route("/api/v1/sessions/s/prompts", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Client::builder().no_proxy().build().unwrap();
+
+        let mut state = TuiState::new(base.as_str());
+        state.input_mode = true;
+        state.input_buffer = "  retry me  ".into();
+        submit_draft(&mut state, &http, &base, "").await;
+        assert!(state.input_mode);
+        assert_eq!(state.input_buffer, "  retry me  ");
+        state.replace_sessions(vec![session("s")]);
+        submit_draft(&mut state, &http, &base, "").await;
+        assert!(state.status_line.contains("503"));
+        assert!(state.input_mode);
+        assert_eq!(state.input_buffer, "  retry me  ");
+        submit_draft(&mut state, &http, &base, "").await;
+        assert!(!state.input_mode);
+        assert!(state.input_buffer.is_empty());
+        server.abort();
     }
 
     #[test]
