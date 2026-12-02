@@ -77,7 +77,7 @@ function startServer(port: number, dataDir: string): ChildProcess {
 }
 
 async function stopServer(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
   });
@@ -92,15 +92,14 @@ async function stopServer(child: ChildProcess): Promise<void> {
   } else {
     child.kill("SIGTERM");
   }
-  await Promise.race([
-    exited,
-    new Promise<void>((resolve) =>
-      setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 5_000)
-    ),
-  ]);
+  const forceStop = setTimeout(() => child.kill("SIGKILL"), 5_000);
+  try {
+    // Restarting on the same port or removing the SQLite directory requires
+    // the old process to have exited, even when it needed a forced stop.
+    await exited;
+  } finally {
+    clearTimeout(forceStop);
+  }
 }
 
 test("automation, attention inbox and conversation branches use the live gateway", async ({ browser }) => {
