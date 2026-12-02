@@ -667,6 +667,20 @@ do_status() {
 do_uninstall() {
   require_linux_systemd
   require_root
+  if [ "$PURGE" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
+    if [ ! -t 0 ]; then
+      die "Refusing to purge $CONFIG_DIR and $DATA_DIR in non-interactive mode without --yes."
+    fi
+    printf '%sThis will uninstall OpenMirasim and permanently delete %s and %s (SQLite DB, sessions, tokens). Continue? [y/N] %s' \
+      "$C_YELLOW" "$CONFIG_DIR" "$DATA_DIR" "$C_RESET"
+    local reply=""
+    read -r reply || die "Aborted purge."
+    case "$reply" in
+      y|Y|yes|YES) ;;
+      *) die "Aborted purge." ;;
+    esac
+  fi
+
   info "Uninstalling OpenMirasim systemd services..."
 
   local unit
@@ -719,19 +733,6 @@ do_uninstall() {
   fi
 
   if [ "$PURGE" -eq 1 ]; then
-    if [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
-      if [ ! -t 0 ]; then
-        die "Refusing to purge $CONFIG_DIR and $DATA_DIR in non-interactive mode without --yes."
-      fi
-      printf '%sThis will permanently delete %s and %s (SQLite DB, sessions, tokens). Continue? [y/N] %s' \
-        "$C_YELLOW" "$CONFIG_DIR" "$DATA_DIR" "$C_RESET"
-      local reply=""
-      read -r reply
-      case "$reply" in
-        y|Y|yes|YES) ;;
-        *) die "Aborted purge." ;;
-      esac
-    fi
     if [ "$DRY_RUN" -eq 1 ]; then
       info "[dry-run] rm -rf $CONFIG_DIR $DATA_DIR"
     else

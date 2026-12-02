@@ -334,6 +334,19 @@ jobs:
             --bin-link-dir "$BIN_LINK_DIR" \
             --status
 
+          # An unconfirmed non-interactive purge must leave the entire installation intact.
+          if sudo bash scripts/install-systemd.sh --uninstall --purge \
+              --prefix "$PREFIX" --config-dir "$CONFIG_DIR" --data-dir "$DATA_DIR" \
+              --unit-dir "$UNIT_DIR" --bin-link-dir "$BIN_LINK_DIR" </dev/null; then
+            echo "::error::Unconfirmed purge succeeded"
+            exit 1
+          fi
+          test -f "$UNIT_DIR/openmirasim-server.service"
+          test -x "$PREFIX/bin/om-server"
+          test -L "$BIN_LINK_DIR/om-server"
+          sudo test -f "$CONFIG_DIR/server.env"
+          sudo test -d "$DATA_DIR"
+
           # 7. Verify --uninstall --purge --yes cleans all managed units, symlinks, and directories
           sudo bash scripts/install-systemd.sh \
             --prefix "$PREFIX" \
