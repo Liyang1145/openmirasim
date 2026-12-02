@@ -1326,14 +1326,12 @@ test.describe("OpenMirasim Full-Stack Phase 0 E2E (real om-server + SQLite + Web
     try {
       await waitForHealthz(baseUrl);
       await page.goto(baseUrl);
-      await page.locator("#server-url").fill(baseUrl);
-      await page.locator("#auth-token").fill(TOKEN);
-      await page.locator("#connect-submit").click();
-      const teamBtn = page.getByRole("button", { name: "协作空间", exact: true });
-      const usageBtn = page.getByRole("button", { name: "用量与套餐", exact: true });
-      await expect(teamBtn.or(usageBtn).first()).toBeVisible({ timeout: 10_000 });
-      if (await teamBtn.isVisible()) await teamBtn.click();
-      await usageBtn.click();
+      await page.locator("#server-url-input").fill(baseUrl);
+      await page.locator("#access-token-input").fill(TOKEN);
+      await page.locator("#connect-submit-btn").click();
+      await page.locator("#open-team-workspace").click();
+      await expect(page.locator("#team-workspace")).toBeVisible({ timeout: 10_000 });
+      await page.locator("#nav-team-usage").click();
 
       // Subscription pool panel should auto-open its import card when no pools exist yet.
       await expect(page.locator("#subscription-pools")).toBeVisible({ timeout: 10_000 });
