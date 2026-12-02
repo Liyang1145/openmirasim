@@ -5,7 +5,7 @@
 //! (`Owner` or `Admin`) and never return raw secrets.
 
 use super::{ApiResult, GatewayState, HttpApiError};
-use crate::db::Authorize;
+use crate::db::{Authorize, ImportPool};
 use crate::proxy::pool::{PoolRouter, extract_jwt_metadata};
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
@@ -360,56 +360,35 @@ async fn import_subscriptions(
         }
     }
 
-    let (pool_id, created_pool) = if let Some(pid) = req.pool_id.clone() {
-        (pid, false)
-    } else {
-        let existing = router.list(&p.space_id);
-        let found = existing
-            .iter()
-            .find(|d| d.pool.provider == target_provider && d.pool.is_default)
-            .or_else(|| existing.iter().find(|d| d.pool.provider == target_provider));
-        if let Some(d) = found {
-            (d.pool.id.clone(), false)
-        } else {
-            let default_name = req
+    let target = match req.pool_id {
+        Some(id) => ImportPool::Existing(id),
+        None => {
+            let name = req
                 .pool_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(truncate_label)
                 .unwrap_or_else(|| default_pool_name_for(&target_provider));
-            let created = router
-                .create_pool(
-                    &p.space_id,
-                    CreatePoolRequest {
-                        name: default_name,
-                        provider: target_provider.clone(),
-                        strategy: None,
-                        drain_threshold_pct: None,
-                        sticky_ttl_secs: None,
-                        rate_limit_placement: None,
-                        session_affinity: None,
-                        fallback_pool_id: None,
-                        make_default: Some(true),
-                    },
-                    pool_auth(&p),
-                )
-                .await?;
-            (created.pool.id, true)
+            ImportPool::DefaultOrNew(router.prepare_pool(
+                &p.space_id,
+                CreatePoolRequest {
+                    name,
+                    provider: target_provider,
+                    strategy: None,
+                    drain_threshold_pct: None,
+                    sticky_ttl_secs: None,
+                    rate_limit_placement: None,
+                    session_affinity: None,
+                    fallback_pool_id: None,
+                    make_default: Some(true),
+                },
+            )?)
         }
     };
-
-    let before_ids: std::collections::HashSet<PoolAccountId> = router
-        .detail(&p.space_id, &pool_id)?
-        .accounts
+    let accounts = parsed
         .into_iter()
-        .map(|a| a.account.id)
-        .collect();
-
-    let mut latest_detail = router.detail(&p.space_id, &pool_id)?;
-    let mut imported_account_ids = Vec::with_capacity(parsed.len());
-    for item in parsed {
-        let add = AddPoolAccountRequest {
+        .map(|item| AddPoolAccountRequest {
             label: item.label,
             kind: item.kind,
             api_key: item.api_key,
@@ -424,20 +403,16 @@ async fn import_subscriptions(
                 .or_else(|| req.egress_proxy_url.clone()),
             max_concurrency: item.max_concurrency.or(req.max_concurrency),
             soft_limit_requests_5h: item.soft_limit_requests_5h.or(req.soft_limit_requests_5h),
-        };
-        latest_detail = router.add_account(&pool_id, add, pool_auth(&p)).await?;
-        if let Some(added) = latest_detail.accounts.iter().rev().find(|a| {
-            !before_ids.contains(&a.account.id) && !imported_account_ids.contains(&a.account.id)
-        }) {
-            imported_account_ids.push(added.account.id.clone());
-        }
-    }
-
+        })
+        .collect();
+    let (detail, created_pool, imported_account_ids) = router
+        .import_accounts(&p.space_id, target, accounts, pool_auth(&p))
+        .await?;
     let _ = gw.team.touch_space(&p.space_id).await;
     Ok((
         StatusCode::CREATED,
         Json(ImportSubscriptionsResponse {
-            pool: latest_detail,
+            pool: detail,
             created_pool,
             imported_count: imported_account_ids.len(),
             imported_account_ids,
