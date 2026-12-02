@@ -518,6 +518,11 @@ fn copy_file_into_worktree(
                     "destination path is a symlink or directory".into(),
                 ));
             }
+            // Replacing a directory entry must still respect a read-only destination.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dest_file)
+                .map_err(|e| CoreError::Workspace(format!("opening destination file: {e}")))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -527,7 +532,7 @@ fn copy_file_into_worktree(
         }
     }
 
-    let copied = std::fs::copy(src_file, &dest_file)
+    let copied = publish_dropped_file(src_file, &canon_dest_dir, &dest_file)
         .map_err(|e| CoreError::Workspace(format!("copying file into session: {e}")))?;
     let canon_dest_file = dest_file
         .canonicalize()
@@ -540,6 +545,20 @@ fn copy_file_into_worktree(
     }
     posix_parts.push(safe_name);
     Ok((posix_parts.join("/"), copied))
+}
+
+/// Publish the completed copy in a single rename so a failed write leaves the user's
+/// previous file intact and readers never observe a partially delivered attachment.
+fn publish_dropped_file(src: &FsPath, dir: &FsPath, dest: &FsPath) -> std::io::Result<u64> {
+    let mut source = std::fs::File::open(src)?;
+    let mut staged = NamedTempFile::new_in(dir)?;
+    let bytes = std::io::copy(&mut source, staged.as_file_mut())?;
+    staged
+        .as_file()
+        .set_permissions(source.metadata()?.permissions())?;
+    staged.as_file().sync_all()?;
+    staged.persist(dest)?;
+    Ok(bytes)
 }
 
 async fn prune_expired_files(db: Db, files_root: PathBuf) {
@@ -1008,6 +1027,16 @@ mod tests {
             std::fs::read(cwd.join(".om-uploads").join("demo.txt")).unwrap(),
             b"hello quick transfer"
         );
+
+        // A process already reading the old file must see one complete version.
+        let staged_path = cwd.join(&rel);
+        let mut reader = std::fs::File::open(&staged_path).unwrap();
+        std::fs::write(&src, b"new version").unwrap();
+        copy_file_into_worktree(&src, &cwd, &sub, "demo.txt").unwrap();
+        let mut original = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut original).unwrap();
+        assert_eq!(original, b"hello quick transfer");
+        assert_eq!(std::fs::read(staged_path).unwrap(), b"new version");
 
         #[cfg(unix)]
         {
