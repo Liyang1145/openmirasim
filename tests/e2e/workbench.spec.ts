@@ -22,6 +22,9 @@ test.describe("OpenMirasim Web Workbench — Phase 0 Acceptance", () => {
       "Phase 0 架构核对"
     );
     await expect(page.locator("#sync-status-chip")).toContainText("已同步");
+    const selectedId = () => page.locator(".session-item.selected").getAttribute("data-session-id");
+    const seededSession = (await selectedId())!;
+    const seededTurn = (await page.locator("[data-session-turn-id]").first().getAttribute("data-session-turn-id"))!;
 
     // 2. Create a fresh OpenCode ACP session
     await page.locator("#new-session-btn").click();
@@ -102,6 +105,23 @@ test.describe("OpenMirasim Web Workbench — Phase 0 Acceptance", () => {
     await expect(page.locator("#session-stream")).toContainText(
       "重连后已通过"
     );
+
+    const session = (await selectedId())!;
+    const firstTurn = (await firstAssistant.getAttribute("data-session-turn-id"))!;
+    const secondTurn = (await secondAssistant.getAttribute("data-session-turn-id"))!;
+    const link = (sid: string, turn: string) => `#/chat/${encodeURIComponent(sid)}?turn=${encodeURIComponent(turn)}`;
+    const focused = page.locator(".turn-assistant.branch-highlight");
+    await page.goto("about:blank");
+    await page.goto("/" + link(session, firstTurn));
+    await expect(focused).toHaveAttribute("data-session-turn-id", firstTurn);
+    await expect(focused).toBeInViewport();
+    for (const [sid, turn] of [[session, secondTurn], [seededSession, seededTurn]]) {
+      await page.evaluate(hash => { location.hash = hash; }, link(sid, turn));
+      await expect(focused).toHaveAttribute("data-session-turn-id", turn);
+      await expect(focused).toBeInViewport();
+    }
+    await page.evaluate(sid => { location.hash = "#/chat/" + sid; }, seededSession);
+    await expect(focused).toHaveCount(0);
 
     expect(consoleErrors).toEqual([]);
   });

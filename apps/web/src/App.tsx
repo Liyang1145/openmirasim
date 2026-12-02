@@ -313,10 +313,9 @@ export function App() {
         ]);
         if (gen !== bootstrapGenRef.current) return false;
         const parsedLoc = parseRoute(window.location);
-        const routeSessionId =
-          parsedLoc.route?.pillar === "chat" ? parsedLoc.route.sessionId : undefined;
+        const chatRoute = parsedLoc.route?.pillar === "chat" ? parsedLoc.route : null;
         const linkedId =
-          routeSessionId ?? new URLSearchParams(window.location.search).get("session");
+          chatRoute?.sessionId ?? new URLSearchParams(window.location.search).get("session");
         let rememberedId: string | null = null;
         try {
           if (me) {
@@ -347,10 +346,7 @@ export function App() {
         const savedSplit = me ? readSplitLayout(sessionPreferenceKey("split", nextClient.serverUrl, me)) : null;
         const restored = me && savedSplit?.open && !hasSessionLink && !hasJoinInProgress()
           ? visibleSplitSessions(savedSplit.sessions, sessionList, me.space_id) : [];
-        const routeView =
-          parsedLoc.route?.pillar === "chat" && parsedLoc.route.view
-            ? parsedLoc.route.view
-            : null;
+        const routeView = chatRoute?.view;
         setStageView(routeView ?? (restored.length ? "split" : "chat"));
         const initialWorkspace: WorkspaceEntry | null =
           nextClient.team && me && !hasSessionLink
@@ -361,14 +357,16 @@ export function App() {
                 : null
             : null;
         setWorkspaceEntry(initialWorkspace);
-        if (parsedLoc.route?.pillar === "chat" && parsedLoc.route.approvalId) {
-          setHighlightedApprovalId(parsedLoc.route.approvalId);
-        }
+        setHighlightedApprovalId(chatRoute?.approvalId ?? null);
         setHarnesses(harnessList);
         setWorkspaces(workspaceList);
         setSessions(sessionList);
         const preferredId = linkedId || restored[0] || rememberedId;
-        setSelectedSessionId(sessionList.find(s => s.id === preferredId)?.id ?? sessionList[0]?.id ?? null);
+        const activeId = sessionList.find(s => s.id === preferredId)?.id ?? sessionList[0]?.id ?? null;
+        setSelectedSessionId(activeId);
+        setHighlightedTurn(chatRoute?.turnId && !chatRoute.approvalId && activeId && (!linkedId || activeId === linkedId)
+          ? { sessionId: activeId, turnId: chatRoute.turnId }
+          : null);
         return true;
       } catch (err) {
         if (gen === bootstrapGenRef.current) {
@@ -583,6 +581,7 @@ export function App() {
       } else if (r.pillar === "projects") {
         if (client.team && principal) enterWorkspace("room");
       } else {
+        const targetId = r.sessionId ?? selectedSessionId;
         setWorkspaceEntry(null);
         if (r.action === "new" && canManageSession) {
           setNewModalOpen(true);
@@ -597,6 +596,8 @@ export function App() {
         }
         if (r.approvalId) {
           setHighlightedApprovalId(r.approvalId);
+        } else if (r.turnId && targetId) {
+          setHighlightedTurn({ sessionId: targetId, turnId: r.turnId });
         }
         if (r.drawer === "worktree") {
           setWorktreeOpen(true);
