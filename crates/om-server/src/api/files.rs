@@ -442,6 +442,32 @@ pub(crate) fn resolve_safe_target_subdir(target_dir: Option<&str>) -> CoreResult
     Ok(out)
 }
 
+/// Retain the transfer's display name on filesystems that can represent it. On
+/// Unix, a short hash keeps names with the same truncated stem distinguishable.
+#[cfg(unix)]
+fn worktree_filename(dir: &FsPath, name: String) -> String {
+    const MAX_BYTES: usize = 255;
+    if name.len() <= MAX_BYTES
+        || !std::fs::symlink_metadata(dir.join(&name))
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ENAMETOOLONG))
+    {
+        return name;
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let mut suffix = format!("-{}", hex_lower(&digest[..8]));
+    if let Some((_, extension)) = name.rsplit_once('.')
+        && suffix.len() + 1 + extension.len() < MAX_BYTES
+    {
+        suffix.push('.');
+        suffix.push_str(extension);
+    }
+    let mut end = MAX_BYTES - suffix.len();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &name[..end])
+}
+
 fn copy_file_into_worktree(
     src_file: &FsPath,
     cwd: &FsPath,
@@ -510,6 +536,8 @@ fn copy_file_into_worktree(
     }
 
     let safe_name = sanitize_filename(filename);
+    #[cfg(unix)]
+    let safe_name = worktree_filename(&canon_dest_dir, safe_name);
     let dest_file = canon_dest_dir.join(&safe_name);
     match std::fs::symlink_metadata(&dest_file) {
         Ok(meta) => {
@@ -1008,6 +1036,35 @@ mod tests {
                 "expected invalid target_dir: {bad}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn long_unicode_drops_preserve_extensions_and_distinct_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let sub = FsPath::new("uploads");
+        let prefix = format!("📄{}", "文".repeat(90));
+        let mut dropped = Vec::new();
+        for tail in ["甲", "乙"] {
+            let name = format!("{prefix}{tail}.数据");
+            std::fs::write(&src, tail.as_bytes()).unwrap();
+            let (rel, _) = copy_file_into_worktree(&src, dir.path(), sub, &name).unwrap();
+            let leaf = rel.strip_prefix("uploads/").unwrap();
+            assert!(leaf.starts_with('📄') && leaf.ends_with(".数据"));
+            if leaf != name {
+                assert!(leaf.len() <= 255);
+            }
+            dropped.push(dir.path().join(rel));
+        }
+        assert_ne!(dropped[0], dropped[1]);
+        assert_eq!(std::fs::read_to_string(&dropped[0]).unwrap(), "甲");
+        assert_eq!(std::fs::read_to_string(&dropped[1]).unwrap(), "乙");
+
+        let exact = format!("{}ab.txt", "文".repeat(83));
+        assert_eq!(exact.len(), 255);
+        let (rel, _) = copy_file_into_worktree(&src, dir.path(), sub, &exact).unwrap();
+        assert_eq!(rel, format!("uploads/{exact}"));
     }
 
     #[test]
