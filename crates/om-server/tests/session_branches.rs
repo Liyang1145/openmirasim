@@ -521,6 +521,72 @@ async fn failed_start_resumes_same_child_and_utf8_history_is_bounded() {
     f.orch.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn acp_branch_recovers_its_own_dialogue_when_native_load_is_unsupported() {
+    let f = Fixture::new().await;
+    let harness = om_server::acp::AcpHarness::new(
+        "fresh-acp",
+        om_core::sandbox::CommandSpec::new(env!("CARGO_BIN_EXE_om-fake-acp-agent"))
+            .env("FAKE_ACP_NO_LOAD", "1"),
+    );
+    f.orch.registry().register(Arc::new(harness));
+    let parent = f.source(None, false).await;
+    let selected = f.turn(&parent.id, Prompt::text("ancestor alpha")).await;
+    let child = f
+        .create(
+            &parent.id,
+            json!({
+                "mode":"fork", "turn_id":selected, "request_id":"restart",
+                "harness_id":"fresh-acp", "instruction":"child beta"
+            }),
+        )
+        .await;
+    f.wait_for(&child.id, |e| matches!(e, EventPayload::TurnEnded { .. }))
+        .await;
+    f.turn(&child.id, Prompt::text("later gamma")).await;
+    f.orch.shutdown_all().await;
+    f.orch.recover().await.unwrap();
+    f.orch.resume_session(&child.id).await.unwrap();
+    f.wait_for(&child.id, |e| {
+        matches!(e, EventPayload::Error { message }
+        if message.contains("工具的临时状态无法恢复"))
+    })
+    .await;
+    let turn = f.turn(&child.id, Prompt::text("continue delta")).await;
+    let events = f.events(&child.id).await;
+    let prompts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::PromptSubmitted { prompt, .. } => Some(prompt.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        [
+            Prompt::text("child beta"),
+            Prompt::text("later gamma"),
+            Prompt::text("continue delta")
+        ]
+    );
+    let resumed: Vec<_> = events
+        .into_iter()
+        .filter(|event| {
+            matches!(&event.payload, EventPayload::AgentMessageChunk { turn_id, .. } if turn_id == &turn)
+        })
+        .collect();
+    let answer = response(&resumed);
+    for text in [
+        "ancestor alpha",
+        "child beta",
+        "later gamma",
+        "continue delta",
+    ] {
+        assert!(answer.contains(text), "{answer}");
+    }
+    f.orch.shutdown_all().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cli_adapters_receive_changed_model_and_independent_history_without_native_resume() {

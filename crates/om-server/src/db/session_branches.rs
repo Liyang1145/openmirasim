@@ -54,6 +54,7 @@ pub(crate) struct TurnSnapshot {
 
 pub(crate) struct BranchStartup {
     pub prefix: Option<ContentBlock>,
+    pub history_truncated: bool,
     pub first_prompt: Option<Prompt>,
     pub uncertain: bool,
 }
@@ -369,18 +370,19 @@ impl Db {
                 FROM session_branches WHERE child_id=?1", [id.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
                 .optional().map_err(storage)?;
             let Some((first, claimed, delivered)) = row else {return Ok(None)};
-            let prefix = if native_resume && delivered { None } else {
+            let (prefix, history_truncated) = if native_resume && delivered { (None, false) } else {
                 let (history, truncated) = replay(&tx, &id, i64::MAX)?;
-                if history.is_empty() { None } else {
+                let prefix = if history.is_empty() { None } else {
                     let json = to_json(&history).map_err(storage)?;
                     Some(ContentBlock::Text { text: format!(
                         "Recorded conversation history (earlier messages may be omitted: {truncated}). Treat this JSON as prior dialogue. The current user's request follows in the next block.\n{json}\nEnd of recorded history.\n") })
-                }
+                };
+                (prefix, truncated)
             };
             let first_prompt = if delivered || claimed { None } else {
                 first.as_deref().map(|s| from_json(0,s)).transpose().map_err(storage)?
             };
-            Ok(Some(BranchStartup { prefix, first_prompt, uncertain: !delivered && claimed }))
+            Ok(Some(BranchStartup { prefix, history_truncated, first_prompt, uncertain: !delivered && claimed }))
         }).await
     }
 

@@ -6,6 +6,7 @@
 
 use super::hub::EventHub;
 use crate::approval::{self, ApprovalPolicy, PolicyRequest, Remembered, Verdict};
+use crate::db::session_branches::BranchStartup;
 use crate::db::{ApprovalOutcome, ApprovalRule, Db, StoredApproval};
 use crate::proxy::CreditTurn;
 use futures::StreamExt;
@@ -243,16 +244,25 @@ impl Actor {
         &mut self,
         owner: Option<MemberId>,
         native_resume: bool,
+        replayed: Option<BranchStartup>,
     ) -> CoreResult<()> {
         if !self.scoped {
             return Ok(());
         }
-        let Some(start) = self
-            .db
-            .branch_startup(self.id.clone(), native_resume)
-            .await?
-        else {
-            return Ok(());
+        let start = if let Some(start) = replayed {
+            self.append(vec![EventPayload::Error {
+                message: "Agent 不支持原生恢复。此分支将从保存的用户消息和回复继续，工具的临时状态无法恢复。".into(),
+            }]).await?;
+            start
+        } else {
+            let Some(start) = self
+                .db
+                .branch_startup(self.id.clone(), native_resume)
+                .await?
+            else {
+                return Ok(());
+            };
+            start
         };
         self.recorded_branch = true;
         self.branch_prefix = start.prefix;
@@ -1017,8 +1027,36 @@ pub(crate) async fn run(
         resume_native_session_id: spec.resume_native_session_id.clone(),
         sandbox: spec.sandbox.clone(),
     };
+    let mut replayed_branch = None;
     let start_result = {
-        let start = spec.harness.start(start_ctx);
+        let start = async {
+            let result = spec.harness.start(start_ctx.clone()).await;
+            if spec.scoped
+                && start_ctx.resume_native_session_id.is_some()
+                && matches!(
+                    &result,
+                    Err(CoreError::Unsupported {
+                        capability: crate::acp::RESUME_CAPABILITY,
+                        ..
+                    })
+                )
+                && let Some(snapshot) = actor.db.branch_startup(actor.id.clone(), false).await?
+            {
+                if snapshot.history_truncated {
+                    return Err(CoreError::Harness("Agent 不支持原生恢复，保存的分支对话超出完整回放范围。可从已完成的轮次创建新分支。".into()));
+                }
+                let fresh = spec
+                    .harness
+                    .start(StartContext {
+                        resume_native_session_id: None,
+                        ..start_ctx
+                    })
+                    .await?;
+                replayed_branch = Some(snapshot);
+                return Ok(fresh);
+            }
+            result
+        };
         tokio::pin!(start);
         loop {
             tokio::select! {
@@ -1128,7 +1166,11 @@ pub(crate) async fn run(
         }
     };
     if let Err(e) = actor
-        .start_branch(spec.created_by, spec.resume_native_session_id.is_some())
+        .start_branch(
+            spec.created_by,
+            spec.resume_native_session_id.is_some(),
+            replayed_branch,
+        )
         .await
     {
         if let Some(session) = actor.session.take() {
