@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+#[cfg(test)]
 use bytes::Bytes;
 use futures::StreamExt;
 use om_core::auth::{Action, Principal};
@@ -16,9 +17,9 @@ use om_core::ids::SessionId;
 use om_core::{CoreError, CoreResult, now_ms};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Component, Path as FsPath, PathBuf};
-use tokio::io::AsyncReadExt;
+use tempfile::{NamedTempFile, TempPath};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 /// Hard maximum size for a single quick-transfer upload (50 MiB).
@@ -127,24 +128,6 @@ fn ensure_private_dir(path: &FsPath) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn create_private_file(path: &FsPath) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_file(path: &FsPath) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -332,88 +315,44 @@ async fn remove_file_best_effort(path: PathBuf) {
     .await;
 }
 
-/// Streams `body` chunk-by-chunk through a bounded channel into a blocking private file,
-/// computing an incremental SHA-256 digest and enforcing `max_bytes`. Cleans up `tmp_path`
-/// on any error.
+/// The path guard removes the partial upload on body errors or request cancellation.
 async fn write_stream_to_temp(
     body: Body,
     files_root: PathBuf,
     space_dir: PathBuf,
-    tmp_path: PathBuf,
     max_bytes: usize,
-) -> CoreResult<(u64, String)> {
-    let max_u64 = max_bytes as u64;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(8);
-    let writer_tmp = tmp_path.clone();
-    let writer = tokio::task::spawn_blocking(move || -> CoreResult<(u64, String)> {
-        ensure_private_dir(&files_root)
-            .map_err(|e| CoreError::Storage(format!("creating files root: {e}")))?;
-        ensure_private_dir(&space_dir)
-            .map_err(|e| CoreError::Storage(format!("creating space files dir: {e}")))?;
-        let mut file = create_private_file(&writer_tmp)
-            .map_err(|e| CoreError::Storage(format!("creating temp upload file: {e}")))?;
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-        while let Some(chunk) = rx.blocking_recv() {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > max_u64 {
-                return Err(CoreError::InvalidInput(format!(
-                    "file exceeds maximum size of {max_bytes} bytes"
-                )));
-            }
-            if !chunk.is_empty() {
-                file.write_all(&chunk)
-                    .map_err(|e| CoreError::Storage(format!("writing uploaded chunk: {e}")))?;
-                hasher.update(&chunk);
-            }
-        }
-        file.flush()
-            .map_err(|e| CoreError::Storage(format!("flushing uploaded file: {e}")))?;
-        Ok((total, hex_lower(&hasher.finalize())))
-    });
-
+) -> CoreResult<(TempPath, u64, String)> {
+    let temp = tokio::task::spawn_blocking(move || {
+        ensure_private_dir(&files_root)?;
+        ensure_private_dir(&space_dir)?;
+        NamedTempFile::new_in(space_dir)
+    })
+    .await
+    .map_err(|e| CoreError::Storage(format!("creating upload task failed: {e}")))?
+    .map_err(|e| CoreError::Storage(format!("creating temp upload file: {e}")))?;
+    let (file, path) = temp.into_parts();
+    let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
     let mut stream = body.into_data_stream();
-    let mut seen: u64 = 0;
-    let mut stream_err: Option<CoreError> = None;
-    while let Some(next_chunk) = stream.next().await {
-        match next_chunk {
-            Ok(chunk) => {
-                seen = seen.saturating_add(chunk.len() as u64);
-                if seen > max_u64 {
-                    stream_err = Some(CoreError::InvalidInput(format!(
-                        "file exceeds maximum size of {max_bytes} bytes"
-                    )));
-                    break;
-                }
-                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                stream_err = Some(CoreError::InvalidInput(format!(
-                    "failed to read request body: {e}"
-                )));
-                break;
-            }
+    let mut total = 0u64;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|e| CoreError::InvalidInput(format!("failed to read request body: {e}")))?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes as u64 {
+            return Err(CoreError::InvalidInput(format!(
+                "file exceeds maximum size of {max_bytes} bytes"
+            )));
         }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| CoreError::Storage(format!("writing uploaded chunk: {e}")))?;
+        hasher.update(&chunk);
     }
-    drop(tx);
-
-    let write_res = writer
+    file.flush()
         .await
-        .map_err(|e| CoreError::Storage(format!("upload writer task failed: {e}")));
-
-    if let Some(err) = stream_err {
-        remove_file_best_effort(tmp_path).await;
-        return Err(err);
-    }
-    match write_res {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(err)) | Err(err) => {
-            remove_file_best_effort(tmp_path).await;
-            Err(err)
-        }
-    }
+        .map_err(|e| CoreError::Storage(format!("flushing uploaded file: {e}")))?;
+    Ok((path, total, hex_lower(&hasher.finalize())))
 }
 
 fn resolve_contained_file(
@@ -724,28 +663,11 @@ async fn upload_file(
     let file_id = uuid::Uuid::now_v7().to_string();
     let files_root = files_root_for_db(db.path());
     let space_dir = files_root.join(&space_comp);
-    let tmp_path = space_dir.join(format!(".{file_id}.part"));
     let final_path = space_dir.join(&file_id);
     let storage_rel_path = format!("{space_comp}/{file_id}");
 
-    let (size_bytes, sha256) = write_stream_to_temp(
-        body,
-        files_root.clone(),
-        space_dir,
-        tmp_path.clone(),
-        MAX_TRANSFER_FILE_BYTES,
-    )
-    .await?;
-
-    let rename_tmp = tmp_path.clone();
-    let rename_dst = final_path.clone();
-    let rename_res = tokio::task::spawn_blocking(move || std::fs::rename(&rename_tmp, &rename_dst))
-        .await
-        .map_err(|e| CoreError::Storage(format!("rename task failed: {e}")))?;
-    if let Err(e) = rename_res {
-        remove_file_best_effort(tmp_path).await;
-        return Err(CoreError::Storage(format!("finalizing uploaded file: {e}")).into());
-    }
+    let (upload, size_bytes, sha256) =
+        write_stream_to_temp(body, files_root.clone(), space_dir, MAX_TRANSFER_FILE_BYTES).await?;
 
     let new_record = NewTeamFile {
         id: file_id,
@@ -762,15 +684,28 @@ async fn upload_file(
         created_at: now,
         expires_at,
     };
-    let saved = match db.create_team_file(new_record).await {
-        Ok(rec) => rec,
-        Err(err) => {
-            remove_file_best_effort(final_path).await;
-            return Err(err.into());
-        }
-    };
-    gw.team.notify();
-    tokio::spawn(prune_expired_files(db.clone(), files_root));
+    // Once the entire body has arrived, finish registering the file even if the
+    // client disconnects between moving it into place and committing the database row.
+    let db = db.clone();
+    let saved = tokio::spawn(async move {
+        let dest = final_path.clone();
+        tokio::task::spawn_blocking(move || upload.persist_noclobber(dest))
+            .await
+            .map_err(|e| CoreError::Storage(format!("rename task failed: {e}")))?
+            .map_err(|e| CoreError::Storage(format!("finalizing uploaded file: {e}")))?;
+        let saved = match db.create_team_file(new_record).await {
+            Ok(saved) => saved,
+            Err(err) => {
+                remove_file_best_effort(final_path).await;
+                return Err(err);
+            }
+        };
+        gw.team.notify();
+        tokio::spawn(prune_expired_files(db, files_root));
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| CoreError::Storage(format!("upload commit task failed: {e}")))??;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -1092,11 +1027,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_an_upload_removes_its_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let space = root.join("space-1");
+        let body = Body::from_stream(
+            futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"partial"))])
+                .chain(futures::stream::pending()),
+        );
+        let writer = tokio::spawn(write_stream_to_temp(body, root, space.clone(), 1024));
+        // Wait until the blocking writer owns a real file before cancelling the request.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !std::fs::read_dir(&space).is_ok_and(|mut files| files.next().is_some()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while std::fs::read_dir(&space).unwrap().next().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled upload should release its temp file");
+    }
+
+    #[tokio::test]
     async fn streaming_upload_computes_sha256_and_enforces_limit() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("files");
         let space_dir = root.join("space-1");
-        let tmp = space_dir.join(".f1.part");
 
         let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
             Ok(Bytes::from_static(b"hello ")),
@@ -1104,26 +1067,26 @@ mod tests {
             Ok(Bytes::from_static(b"world")),
         ];
         let body = Body::from_stream(futures::stream::iter(chunks));
-        let (size, digest) =
-            write_stream_to_temp(body, root.clone(), space_dir.clone(), tmp.clone(), 1024)
+        let (temp, size, digest) =
+            write_stream_to_temp(body, root.clone(), space_dir.clone(), 1024)
                 .await
                 .unwrap();
         assert_eq!(size, 21);
         let expected = hex_lower(&Sha256::digest(b"hello streaming world"));
         assert_eq!(digest, expected);
-        assert_eq!(std::fs::read(&tmp).unwrap(), b"hello streaming world");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"hello streaming world");
 
         // Exceeding max_bytes fails and removes the partial temp file.
-        let tmp_over = space_dir.join(".over.part");
+        drop(temp);
         let big_chunks: Vec<Result<Bytes, std::io::Error>> = vec![
             Ok(Bytes::from(vec![b'x'; 8])),
             Ok(Bytes::from(vec![b'y'; 8])),
         ];
         let big_body = Body::from_stream(futures::stream::iter(big_chunks));
-        let err = write_stream_to_temp(big_body, root, space_dir, tmp_over.clone(), 10)
+        let err = write_stream_to_temp(big_body, root, space_dir.clone(), 10)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::InvalidInput(_)));
-        assert!(!tmp_over.exists());
+        assert!(std::fs::read_dir(space_dir).unwrap().next().is_none());
     }
 }
