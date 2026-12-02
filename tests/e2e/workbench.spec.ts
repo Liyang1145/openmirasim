@@ -118,6 +118,14 @@ test("split panes keep independent messages, controls and layout across a refres
     await page.locator("#confirm-create-session-btn").click();
     await expect(page.locator("#active-session-title")).toHaveText(title);
   }
+  const composer = page.locator("#prompt-textarea");
+  const sidebar = page.locator("#session-list");
+  await composer.fill("分屏丙还没发送");
+  await sidebar.getByRole("button", { name: /分屏甲/ }).click();
+  await expect(composer).toHaveValue("");
+  await composer.fill("分屏甲还没发送");
+  await sidebar.getByRole("button", { name: /分屏丙/ }).click();
+  await expect(composer).toHaveValue("分屏丙还没发送");
   await page.getByRole("tab", { name: "分屏" }).click();
   const chooser = page.getByRole("combobox", { name: "添加会话到分屏" });
   const pane = (name: string) => page.locator("[data-split-session]").filter({ has: page.getByRole("heading", { name }) });
@@ -125,6 +133,8 @@ test("split panes keep independent messages, controls and layout across a refres
   await expect(pinned).toHaveCount(1);
   await chooser.selectOption({ label: titles[0] });
   const first = pane(titles[0]);
+  await expect(pinned.getByRole("textbox")).toHaveValue("分屏丙还没发送");
+  await expect(first.getByRole("textbox")).toHaveValue("分屏甲还没发送");
   await pinned.getByRole("textbox").fill("暂存的草稿");
   await first.getByRole("textbox").fill("请运行分屏审批检查");
   await first.getByRole("button", { name: "发送", exact: true }).click();
