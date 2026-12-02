@@ -608,6 +608,45 @@ async fn large_untracked_binary_leaves_room_for_later_patches() {
 }
 
 #[tokio::test]
+async fn patch_byte_limit_preserves_complete_utf8_characters() {
+    let mut f = fx().await;
+    let ws = f
+        .mgr
+        .register(f.space.clone(), "app", &f.repo.to_string_lossy())
+        .await
+        .unwrap();
+    let (sid, info) = checkout(&f, &ws).await;
+    let path = Path::new(&info.path).join("README.md");
+    std::fs::write(&path, "keep � 字\n").unwrap();
+    let full = f.mgr.diff(&sid).await.unwrap();
+    let start = full.patch.find('字').unwrap();
+    for cap in [start + 1, start + 2, start + 3] {
+        Arc::make_mut(&mut f.mgr.config).max_patch_bytes = cap;
+        let partial = f.mgr.diff(&sid).await.unwrap();
+        assert!(partial.truncated);
+        let expected_end = if cap == start + 3 { cap } else { start };
+        assert_eq!(partial.patch, &full.patch[..expected_end]);
+    }
+
+    // Git emits non-UTF-8 text as bytes too. Replacing each bad byte expands
+    // the returned string, even when the raw Git output fits exactly.
+    let mut invalid = vec![0xff; 16];
+    invalid.push(b'\n');
+    std::fs::write(&path, invalid).unwrap();
+    Arc::make_mut(&mut f.mgr.config).max_patch_bytes = 4096;
+    let full = f.mgr.diff(&sid).await.unwrap();
+    assert!(!full.truncated);
+    let start = full.patch.find('�').unwrap();
+    assert_eq!(&full.patch[start..], format!("{}\n", "�".repeat(16)));
+    let raw_len = start + 16 + 1;
+    Arc::make_mut(&mut f.mgr.config).max_patch_bytes = raw_len;
+    let partial = f.mgr.diff(&sid).await.unwrap();
+    assert!(partial.truncated);
+    // The final 17 bytes fit five complete replacement characters.
+    assert_eq!(partial.patch, &full.patch[..start + 15]);
+}
+
+#[tokio::test]
 async fn diff_truncation_is_reported_at_the_cap() {
     let tmp = tempfile::tempdir().unwrap();
     let f = fx().await;

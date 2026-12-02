@@ -828,12 +828,13 @@ impl WorkspaceManager {
 
         patch.extend_from_slice(&extra_patch);
         files.extend(extra_files);
+        let (patch, patch_truncated) = decode_patch(&patch, max, extra_truncated);
 
         Ok(WorktreeDiff {
             base_commit: base,
             files,
-            patch: String::from_utf8_lossy(&patch).into_owned(),
-            truncated: files_truncated || extra_truncated,
+            patch,
+            truncated: files_truncated || patch_truncated,
         })
     }
 
@@ -1002,6 +1003,42 @@ impl WorkspaceManager {
         self.remove_session_home(wt.home_path.as_deref());
         res
     }
+}
+
+fn decode_patch(bytes: &[u8], max: usize, raw_truncated: bool) -> (String, bool) {
+    let mut text = String::with_capacity(bytes.len().min(max));
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        let valid = chunk.valid();
+        let room = max - text.len();
+        if valid.len() > room {
+            let mut end = room;
+            while !valid.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&valid[..end]);
+            return (text, true);
+        }
+        text.push_str(valid);
+
+        let invalid = chunk.invalid();
+        if invalid.is_empty() {
+            continue;
+        }
+        // Git's byte limit may have split a valid character. Discard only that
+        // incomplete suffix. Malformed source bytes still display as U+FFFD.
+        if raw_truncated
+            && chunks.peek().is_none()
+            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
+        {
+            break;
+        }
+        if max - text.len() < char::REPLACEMENT_CHARACTER.len_utf8() {
+            return (text, true);
+        }
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    (text, raw_truncated)
 }
 
 fn format_untracked_patch(path: &str, bytes: &[u8], file_truncated: bool) -> Vec<u8> {
