@@ -391,17 +391,9 @@ fn parse_upstream_base(raw: &str) -> CoreResult<reqwest::Url> {
     Ok(base)
 }
 
-/// Validates that a pool relay or egress proxy URL does not target private, link-local,
-/// metadata, or (unless explicitly enabled) loopback addresses.
-pub(super) fn validate_proxy_target_host(
-    url: &reqwest::Url,
-    allow_loopback: bool,
-) -> CoreResult<()> {
-    validate_proxy_target_host_with_policy(url, allow_loopback, false)
-}
-
-/// Like [`validate_proxy_target_host`], with optional opt-in for loopback/RFC1918 LAN
-/// self-hosted relays (`allow_private`), while ALWAYS blocking link-local / cloud metadata.
+/// Validates that a pool relay or egress proxy URL does not target link-local / cloud metadata,
+/// and blocks private or loopback addresses unless explicitly enabled via `allow_private` or
+/// `allow_loopback`.
 pub(super) fn validate_proxy_target_host_with_policy(
     url: &reqwest::Url,
     allow_loopback: bool,

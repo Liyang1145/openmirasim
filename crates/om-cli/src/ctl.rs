@@ -1726,8 +1726,10 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                 egress_proxy_url,
             } => {
                 let payload = match file {
-                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| {
-                        format!("failed to read import file {}: {e}", path.display())
+                    Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| CtlError {
+                        status: None,
+                        message: format!("failed to read import file {}: {e}", path.display()),
+                        body: None,
                     })?),
                     None => None,
                 };
@@ -1745,7 +1747,7 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                 if let Some(v) = label {
                     body.insert("label".into(), json!(v));
                 }
-                if *from_host_cli {
+                if from_host_cli {
                     body.insert("from_host_cli".into(), json!(true));
                 }
                 if let Some(v) = payload {
@@ -1783,8 +1785,8 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                 pool_id,
                 account_id,
             } => {
-                validate_path_segment("pool_id", pool_id)?;
-                validate_path_segment("account_id", account_id)?;
+                let pool_id = validate_path_segment("pool_id", &pool_id)?;
+                let account_id = validate_path_segment("account_id", &account_id)?;
                 client
                     .send_segments(
                         Method::POST,
@@ -1801,8 +1803,8 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                 pool_id,
                 account_id,
             } => {
-                validate_path_segment("pool_id", pool_id)?;
-                validate_path_segment("account_id", account_id)?;
+                let pool_id = validate_path_segment("pool_id", &pool_id)?;
+                let account_id = validate_path_segment("account_id", &account_id)?;
                 client
                     .send_segments(
                         Method::POST,
@@ -1825,8 +1827,8 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                 pool_id,
                 account_id,
             } => {
-                validate_path_segment("pool_id", pool_id)?;
-                validate_path_segment("account_id", account_id)?;
+                let pool_id = validate_path_segment("pool_id", &pool_id)?;
+                let account_id = validate_path_segment("account_id", &account_id)?;
                 client
                     .send_segments(
                         Method::DELETE,
@@ -1838,7 +1840,7 @@ pub async fn run(args: CtlArgs) -> Result<Value, CtlError> {
                     .await
             }
             PoolCmd::DeletePool { pool_id } => {
-                validate_path_segment("pool_id", pool_id)?;
+                let pool_id = validate_path_segment("pool_id", &pool_id)?;
                 client
                     .send_segments(
                         Method::DELETE,
