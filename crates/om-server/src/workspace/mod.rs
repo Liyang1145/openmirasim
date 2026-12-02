@@ -1054,15 +1054,15 @@ fn format_untracked_patch(path: &str, bytes: &[u8], file_truncated: bool) -> Vec
         return out;
     }
     let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let count = lines.len();
+    let lines = text.split_inclusive('\n');
+    let count = lines.clone().count();
     let range = if count == 1 {
         "1".to_string()
     } else {
         format!("1,{count}")
     };
     out.extend_from_slice(format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +{range} @@\n").as_bytes());
-    for line in &lines {
+    for line in lines {
         out.push(b'+');
         out.extend_from_slice(line.as_bytes());
         if !line.ends_with('\n') {
